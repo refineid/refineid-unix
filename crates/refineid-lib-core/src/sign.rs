@@ -29,8 +29,9 @@ pub use refineid_sign::commands::{
     SHA512_LEN as SHA512_DIGEST_LEN,
 };
 pub use refineid_sign::{
-    ECDSA_P256_SIG_BYTES, ECDSA_P384_SIG_BYTES, KEY_REF_AUTH, KEY_REF_SIGN, ORG_QUALIFIED_KEY_REF,
-    RSA_3072_MODULUS_BYTES, RSA_3072_SIG_BYTES, RecoveredPlaintext, SignScheme,
+    ECDSA_P256_SIG_BYTES, ECDSA_P384_SIG_BYTES, ESTONIAN_QUALIFIED_KEY_REF, KEY_REF_AUTH,
+    KEY_REF_SIGN, ORG_QUALIFIED_KEY_REF, RSA_3072_MODULUS_BYTES, RSA_3072_SIG_BYTES,
+    RecoveredPlaintext, SignScheme,
 };
 
 use refineid_apdu::{ApduClass, CommandHeader, StatusWord};
@@ -76,6 +77,9 @@ pub enum QualifiedSignScheme {
     Citizen,
     /// FINEID S4 organizational card ([`ORG_QUALIFIED_KEY_REF`] in `DF.ESIGN`).
     Organizational,
+    /// EstEID 2025 card ([`ESTONIAN_QUALIFIED_KEY_REF`] default, or
+    /// EF.PrKDF-discovered reference via [`KeyRef::DiscoveredQualified`]).
+    Estonian,
 }
 
 /// Refusal when a card family has no supported qualified signing path
@@ -98,7 +102,7 @@ impl TryFrom<PinReferenceScheme> for QualifiedSignScheme {
         match scheme {
             PinReferenceScheme::Citizen => Ok(Self::Citizen),
             PinReferenceScheme::Organizational => Ok(Self::Organizational),
-            PinReferenceScheme::Estonian => Err(UnsupportedQualifiedScheme(scheme)),
+            PinReferenceScheme::Estonian => Ok(Self::Estonian),
         }
     }
 }
@@ -111,6 +115,9 @@ pub enum KeyRef {
     /// Authentication key whose reference was discovered from an ISO/IEC
     /// 7816-15 `EF.PrKDF` entry (e.g. Estonian eID).
     DiscoveredAuth(refineid_pkcs15::KeyReference),
+    /// Qualified-signature key whose reference was discovered from an
+    /// ISO/IEC 7816-15 `EF.PrKDF` entry (e.g. EstEID 2025).
+    DiscoveredQualified(refineid_pkcs15::QualifiedKeyReference),
     /// Qualified-signature key, PIN2-gated, under a supported
     /// qualified-signing family.
     Sign(QualifiedSignScheme),
@@ -124,14 +131,24 @@ impl KeyRef {
         Self::DiscoveredAuth(reference)
     }
 
+    /// Build a [`KeyRef::DiscoveredQualified`] from a typed `EF.PrKDF`
+    /// qualified-signature key reference resolved by ISO/IEC 7816-15
+    /// directory discovery.
+    #[must_use]
+    pub const fn discovered_qualified(reference: refineid_pkcs15::QualifiedKeyReference) -> Self {
+        Self::DiscoveredQualified(reference)
+    }
+
     /// The card-side reference byte for MSE:SET DST/CT.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::Auth => KEY_REF_AUTH,
             Self::DiscoveredAuth(reference) => reference.as_u8(),
+            Self::DiscoveredQualified(reference) => reference.key_reference().as_u8(),
             Self::Sign(QualifiedSignScheme::Citizen) => KEY_REF_SIGN,
             Self::Sign(QualifiedSignScheme::Organizational) => ORG_QUALIFIED_KEY_REF,
+            Self::Sign(QualifiedSignScheme::Estonian) => ESTONIAN_QUALIFIED_KEY_REF,
         }
     }
 
@@ -281,7 +298,7 @@ fn core_auth_key<'r, 't, T: CardTransport>(
             };
             Some(reads.authentication_key_with_reference(effective, reference))
         }
-        KeyRef::Sign(_) => None,
+        KeyRef::Sign(_) | KeyRef::DiscoveredQualified(_) => None,
     }
 }
 
@@ -732,10 +749,14 @@ mod tests {
     }
 
     #[test]
-    fn estonian_scheme_cannot_become_a_qualified_signing_key() {
+    fn estonian_scheme_maps_to_estonian_qualified_signing_key() {
         assert_eq!(
             QualifiedSignScheme::try_from(PinReferenceScheme::Estonian),
-            Err(UnsupportedQualifiedScheme(PinReferenceScheme::Estonian))
+            Ok(QualifiedSignScheme::Estonian)
+        );
+        assert_eq!(
+            KeyRef::Sign(QualifiedSignScheme::Estonian).as_u8(),
+            ESTONIAN_QUALIFIED_KEY_REF
         );
     }
 

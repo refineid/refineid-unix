@@ -168,19 +168,19 @@ pub trait UiDriver: Send + 'static {
 - `cards: Vec<ManagedCard>` and `selected_card: Option<usize>`: the card in use, a card in a reader here before the phone's card
 - `reader: ReaderPresence` (no reader, empty readers, a card in a reader) and `has_local_card`
 - `can_request: Option<CanRequest>`: a contactless card waits for its card access number, or refused the one typed
-- `pin1_status`, `pin2_status`, `puk_status` and what they allow (`pin1_change_available`, `activation_available`, ...)
-- `pdf_documents: Vec<PathBuf>`, `sign_format`, `sign_result`: the pile, the signing method, the outcome
+- `pin1_status`, `pin2_status`, `puk_status`, `pin2_requires_change_before_signing` and what they allow (`pin1_change_available`, `pin2_change_available`, `activation_available`, ...)
+- `pdf_documents: Vec<PathBuf>`, `sign_format`, `batch_revision`, `sign_result`: the pile, the signing method, the monotonic batch/format revision, the outcome
 - `remote_use`, `phone: Option<PairedPhone>`, `pairing: Option<RappPairingState>`, `phone_reader_empty`, `phone_that_forgot`
-- `busy`, `status_message`: an operation runs; the last failure
+- `busy`, `signing`, `status_message`: an operation runs; signing is in flight; the last failure
 
-`refineid_gui_core::window` derives what the window shows from a state, so both drivers show the same states with the same words: `IdentityLine`, `WindowContent`, `Recovery`, `PinTask` and `attempts_below_full`. Its texts are the Apple app's English source strings for the same states.
+`refineid_gui_core::window` derives what the window shows from a state, so both drivers show the same states with the same words: `IdentityLine`, `WindowContent`, `PinCodesButtonTone`, `Recovery`, `PinTask` and `attempts_below_full`. Its texts are the Apple app's English source strings for the same states.
 
 #### Intent Emitted by Driver (`UserIntent`)
-- `ActivateCard { activation_code, new_pin1, new_pin2 }`
-- `ChangePin { slot, current_pin, new_pin }` and `ReactivatePin { slot, puk, new_pin }`
+- `ActivateCard { activation_code, new_pin1, new_pin2, expected_serial }`
+- `ChangePin { slot, current_pin, new_pin, expected_serial }` and `ReactivatePin { slot, puk, new_pin, expected_serial }`
 - `EnterCan(Can)`
 - `AddDocuments(Vec<PathBuf>)`, `RemoveDocument(PathBuf)`, `ClearDocuments`, `SetSignFormat(SignFormat)`
-- `SignDocuments { pin2 }`
+- `SignDocuments { pin2, expected_serial, expected_batch_revision }`, `AcknowledgeStatus`
 - `StartPairing { code }` and `SetRemoteUse(bool)`
 
 ### 4.3 Workstation UX Hygiene Contract
@@ -193,18 +193,18 @@ In accordance with [RAPP Transport and Discovery Hierarchy Specification](https:
 5. **One Phone per Computer**: The requester keeps one usable pairing. Pairing a phone forgets every earlier pairing: a forgotten pairing serves nothing, tells its phone on the session that holds it or in one attempt of at most 10 seconds, and loses its key when the phone echoes the close or the attempt ends (RAPP v26.11.8 section 4.6 item 6). Forgotten pairings are not shown.
 6. **The Local Card Wins**: With a card in a local reader and a phone paired, the local card is the card in use; the phone's card is used while no local card is present.
 7. **No Explaining Text**: No caption, subtitle or placeholder explains or restates what the window shows.
-8. **No Standards Names**: No control or label names a standard, regulation or acronym for one (ETSI, eIDAS, QES, PAdES, ASiC-E, CAdES, XAdES, ISO); the signing methods are "Separately (PDF)" and "As a package".
+8. **Concise Format Labels**: Format controls match the macOS app ("PDF" and "ASiC-E"), shown only when every queued document is a PDF; mixed or non-PDF piles sign into an ASiC-E container without a format picker.
 9. **Result and Errors Only**: The happy path shows the result and nothing else. A counter at its try limit is not listed.
-10. **Red for Errors Only**: Red marks errors and a credential below the retry floor, beside a mark; every other state is neutral grey.
+10. **Color Semantics**: Red marks errors and a credential below the retry floor; orange marks warnings such as an EstEID 2025 card whose initial Signature PIN 2 must be changed before signing; every other state is neutral.
 11. **No Confirmation Dialogs**: A chosen action happens.
 12. **This Computer's Name**: The workstation names itself to the phone `<operating system> - <host name>`, as "Linux - example-host", "FreeBSD - example-host" or "OpenBSD - example-host", shortened to 256 bytes at a character boundary, and sends it again at the start of every session; the phone's name is refreshed in the pairing record at every session (RAPP v26.11.8 section 4.3 items 3 and 4).
 13. **No Recovery Buttons**: No paused state waits for a resume; back-offs stay silent and clear themselves.
 
 ### 4.4 The One Window
 
-The window follows the Mac app's (`refineid-apple`, `Documentation/design/macos.md`). From the top:
+The window follows the Mac app's (`refineid-apple`, `Documentation/design/macos.md`), 560 px wide with 20 px outer margins, 10 px vertical spacing, and 10 px rounded bordered panels. From the top:
 
-1. **The identity line**, the first that holds:
+1. **The status/identity row** (45 px min-height): a rounded bordered status box on the left with a matching rounded control box 4 px to its right (the remote-use switch "Remote Access" when no local card is present, or the "PIN Codes" button while a local card is in a reader here). The status box displays active signing progress, a failure in red with an "OK" button, a signing outcome with an "OK" button, or the identity line — the first that holds:
    - a card in a reader here: its holder's name, "Reading information…" until it is read, or "Remove the card from the reader for a moment." in orange when the reads repeated while the card settled did not read it;
    - remote use off: "Connect a card reader." with no reader, "Insert the card into the reader." with empty readers;
    - remote use on, a paired phone: "Insert the card into the phone's card reader." when it reports no card there, "*HOLDER NAME* (via phone)" while it serves a card;
@@ -213,13 +213,13 @@ The window follows the Mac app's (`refineid-apple`, `Documentation/design/macos.
    The holder's name is the authentication certificate's common name without its identifier; on an organisation card the organisation the subject names follows verbatim after a comma ("Juutilainen Denis, Testiorganisaatio Oy").
 
    Only the holder's name is in the primary text colour.
-2. **The document drop area**, while an identity is available or documents wait: files are dragged in or picked with "Choose…"; the pile lists every document with its own removal ("Remove *name*"), "Add…" and "Clear".
-3. **The signing controls**, while documents wait: "Signing method" with "Separately (PDF)" and "As a package" (locked to the package while anything but PDFs waits), "Signature PIN 2" unless the paired phone signs, and "Sign…". The phone signs when its card is in use and the pairing grants document signing; Signature PIN 2 is then typed on the phone. A package is one container over every document.
-4. **The outcome of the last action**: "*name* signed" for each signed document, and the failure in red.
+2. **EstEID 2025 unchanged initial PIN 2 notice**: when an inserted EstEID 2025 card reports an unchanged initial Signature PIN 2 (`DF 2F == 00`), a rounded bordered orange notice box ("Change PIN 2 so you can sign documents.") replaces the document drop area, the PIN Codes button tints orange, and the PIN Codes window auto-opens once per insertion pre-selecting "Change PIN 2".
+3. **The document drop area**, while signing is available or documents wait: files are dragged in or picked with "Choose…" inside a rounded bordered box; the pile lists every document with a file icon, middle truncation, an always-visible removal button ("Remove *name*"), a divider, and link-style "Add…" and "Clear" actions.
+4. **The signing controls**, while documents wait: the "PDF" / "ASiC-E" toggle (hidden unless every queued document is a PDF) and a centered prominent "Sign…" button. For a local card, clicking "Sign…" opens a modal "Enter Signature PIN 2" prompt ("Cancel" / "Sign") instead of showing an inline PIN 2 field. For a paired phone that grants document signing, "Sign…" dispatches directly and Signature PIN 2 is typed on the phone.
 
-Three states replace the line and the content: a contactless card asking for its access number shows the six-box entry ("CAN"); a card waiting to be taken into use shows the activation form ("Identity card activation", or "Organisation card activation" for an organization card: "Activation PIN", "New Basic PIN 1", "New Basic PIN 1 again", "New Signature PIN 2", "New Signature PIN 2 again", "Activate Card"); remote use on with no phone paired and nothing waiting shows "Open RefineID remote access on your phone and enter the pairing code:" above the six-box pairing code entry. A pairing code and an access number are always typed into six boxes, never a plain field.
+Three states replace the document content: a contactless card asking for its access number shows the six-box entry ("CAN"); a card waiting to be taken into use shows the activation form ("Identity card activation", or "Organisation card activation" for an organization card: "Activation PIN", "New Basic PIN 1", "New Basic PIN 1 again", "New Signature PIN 2", "New Signature PIN 2 again", "Activate Card"); remote use on with no phone paired and nothing waiting shows "Open RefineID remote access on your phone and enter the pairing code:" above the six-box pairing code entry. While the CAN or activation form is active, the top status row also hides unless an error message is present. A pairing code and an access number are always typed into six boxes, never a plain field.
 
-The header bar holds one control at its right: the remote-use switch ("Remote Access"), or, while a card is in a reader here, the button that opens the "PIN Codes" window. That window holds the tasks "Change Basic PIN 1", "Change Signature PIN 2", "Reset Basic PIN 1" and "Reset Signature PIN 2", and along its foot "Attempts left:" with only the counters below full; the row is hidden while all are full. It opens by itself once per insertion when a counter is on its last two tries or a PIN is at no tries left or blocked, with the Mac's two sentences for that case, offering only the resets, or no task while only other software can help, which is the PUK's last two tries; a PUK at no tries left or blocked still offers the reset, which goes to the card; then the button is red. It closes when the card leaves.
+The "PIN Codes" window holds the segmented tasks "Change PIN 1", "Change PIN 2", "Reset PIN 1" and "Reset PIN 2", and along its foot "Attempts left:" with only the counters below full; the row is hidden while all are full. It opens by itself once per insertion when a counter is on its last try or a PIN is at no tries left or blocked (tinting the PIN Codes button red, with the Mac's two sentences for that case, offering only the resets, or no task while only other software can help, which is the PUK's last try; a PUK at no tries left or blocked still offers the reset, which goes to the card), or when an EstEID 2025 card requires changing its initial Signature PIN 2 (tinting the button orange and selecting "Change PIN 2"). It closes when the card leaves.
 
 ### Phase 1: Unify with Core & Bring in RAPP with CPace PAKE
 - Update `Cargo.toml` to depend on modular `refineid-core` components (`refineid-rapp`, `refineid-sign`, `refineid-emrtd`, `refineid-pcsc`).

@@ -20,3 +20,4 @@ refineid-lib-core.workspace = true
 refineid-rapp-core.workspace = true
 refineid-dev-errors.workspace = true
 fltk.workspace = true
+zeroize.workspace = true

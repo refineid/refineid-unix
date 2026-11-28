@@ -92,23 +92,31 @@ impl ManagedCard {
 
     /// Whether a change with the current PIN passes the retry floor for
     /// `slot`: within the card profile's safe retry counts, or already
-    /// verified. PIN2 on Estonian eID cards lives in the separate QSCD
-    /// application and is refused here.
+    /// verified (never locked or exhausted).
     pub fn pin_change_available(&self, slot: PinSlot, status: Option<&PinStatus>) -> bool {
         let scheme = self.report.pin_reference_scheme;
-        if matches!(
-            (scheme, slot),
-            (PinReferenceScheme::Estonian, PinSlot::Pin2)
-        ) {
-            return false;
-        }
-        status.is_some_and(|&status| check_retry_floor(slot, status, scheme).is_ok())
+        status.is_some_and(|&status| {
+            !matches!(status, PinStatus::Locked)
+                && !matches!(status, PinStatus::Remaining(retries) if retries.is_exhausted())
+                && check_retry_floor(slot, status, scheme).is_ok()
+        })
+    }
+
+    /// Whether the card requires changing its initial Signature PIN 2 before
+    /// document signing is allowed (EstEID 2025 `DF 2F == 00`).
+    #[must_use]
+    pub const fn pin2_requires_change_before_signing(&self) -> bool {
+        self.report.pin2_requires_change_before_signing()
     }
 
     /// Each PIN's readiness ([`PinReadiness::judge`]), PIN 1 then
     /// PIN 2, under the card's activation scheme; without a scheme
-    /// only the PIN changed flag decides.
+    /// only the PIN changed flag decides. Estonian eID cards do not
+    /// use FINEID factory activation.
     pub fn pin_readiness(&self) -> [PinReadiness; 2] {
+        if self.report.pin_reference_scheme == PinReferenceScheme::Estonian {
+            return [PinReadiness::Undecided, PinReadiness::Undecided];
+        }
         let scheme = self.activation_context.as_ref().map(|ctx| ctx.scheme);
         let report = &self.report;
         [
@@ -271,6 +279,8 @@ pub struct UiState {
     pub status_message: String,
     /// True if an asynchronous card inspection, PIN operation, or sign job is running.
     pub busy: bool,
+    /// True specifically while a document signing job is in flight.
+    pub signing: bool,
     /// List of detected smart cards.
     pub cards: Vec<ManagedCard>,
     /// Index of currently selected card.
@@ -301,6 +311,9 @@ pub struct UiState {
     pub organization_card: bool,
     /// Whether the card model supports digital signatures.
     pub signature_supported: bool,
+    /// Whether the selected local card requires changing its initial
+    /// Signature PIN 2 before document signing is allowed (EstEID 2025).
+    pub pin2_requires_change_before_signing: bool,
     /// The PIN and PUK lengths the card in a reader here accepts where
     /// PINs are set, read in its activation session; `None` when they
     /// were not read, and the FINEID bounds apply.
@@ -324,6 +337,9 @@ pub struct UiState {
     pub pdf_documents: Vec<PathBuf>,
     /// Active signature format.
     pub sign_format: SignFormat,
+    /// Monotonic revision incremented on every document-queue or format change,
+    /// binding modal PIN 2 prompts to the exact batch and format shown.
+    pub batch_revision: u64,
     /// Outcome of the last signing operation.
     pub sign_result: Option<String>,
 
@@ -347,6 +363,7 @@ impl Default for UiState {
             window_title: format!("RefineID {}", refineid_lib_core::VERSION),
             status_message: String::new(),
             busy: false,
+            signing: false,
             cards: Vec::new(),
             selected_card: None,
             card_serial: None,
@@ -361,6 +378,7 @@ impl Default for UiState {
             unblock_uses_activation_code: false,
             organization_card: false,
             signature_supported: false,
+            pin2_requires_change_before_signing: false,
             pin_lengths: None,
             has_local_card: false,
             selected_card_is_local: false,
@@ -369,6 +387,7 @@ impl Default for UiState {
             card_unread: false,
             pdf_documents: Vec::new(),
             sign_format: SignFormat::Pades,
+            batch_revision: 0,
             sign_result: None,
             pairing: None,
             phone: None,
@@ -390,6 +409,8 @@ pub enum UserIntent {
         new_pin1: PinBytes,
         /// New PIN2 bytes.
         new_pin2: PinBytes,
+        /// Serial of the local card shown when activation was entered.
+        expected_serial: Option<TokenSerial>,
     },
     /// Change an existing PIN.
     ChangePin {
@@ -399,6 +420,8 @@ pub enum UserIntent {
         current_pin: PinBytes,
         /// New PIN bytes.
         new_pin: PinBytes,
+        /// Serial of the local card shown when the form was filled in.
+        expected_serial: Option<TokenSerial>,
     },
     /// Reactivate a locked PIN using the PUK.
     ReactivatePin {
@@ -408,6 +431,8 @@ pub enum UserIntent {
         puk: PinBytes,
         /// New PIN bytes.
         new_pin: PinBytes,
+        /// Serial of the local card shown when the form was filled in.
+        expected_serial: Option<TokenSerial>,
     },
     /// Open the contactless card in the reader with its card access number.
     EnterCan(Can),
@@ -425,6 +450,14 @@ pub enum UserIntent {
         /// `None` when the paired phone signs, which takes PIN 2 on its
         /// own screen.
         pin2: Option<PinBytes>,
+        /// Token serial of the local card for which the user opened the
+        /// modal PIN 2 prompt; verified before touching PC/SC so a card swap
+        /// while the prompt is open cannot present Card A's PIN to Card B.
+        expected_serial: Option<TokenSerial>,
+        /// Document-queue and format revision captured when the modal PIN 2
+        /// prompt opened; verified before signing so a queue or format change
+        /// while open cannot sign a different batch.
+        expected_batch_revision: Option<u64>,
     },
     /// Pair with the phone showing this code.
     StartPairing {
@@ -433,6 +466,8 @@ pub enum UserIntent {
     },
     /// Turn remote use on or off. Off forgets the paired phone.
     SetRemoteUse(bool),
+    /// Acknowledge and clear the current status/error outcome banner.
+    AcknowledgeStatus,
 }
 
 #[cfg(test)]

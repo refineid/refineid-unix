@@ -346,24 +346,47 @@ impl RefineIdController {
                 activation_code,
                 new_pin1,
                 new_pin2,
-            } => self.activate_card(activation_code, new_pin1, new_pin2),
+                expected_serial,
+            } => self.activate_card(activation_code, new_pin1, new_pin2, expected_serial),
             UserIntent::ChangePin {
                 slot,
                 current_pin,
                 new_pin,
-            } => self.change_pin(slot, current_pin, new_pin),
-            UserIntent::ReactivatePin { slot, puk, new_pin } => {
-                self.reactivate_pin(slot, puk, new_pin)
-            }
+                expected_serial,
+            } => self.change_pin(slot, current_pin, new_pin, expected_serial),
+            UserIntent::ReactivatePin {
+                slot,
+                puk,
+                new_pin,
+                expected_serial,
+            } => self.reactivate_pin(slot, puk, new_pin, expected_serial),
             UserIntent::EnterCan(can) => self.enter_can(can),
             UserIntent::AddDocuments(paths) => self.add_documents(paths),
             UserIntent::RemoveDocument(path) => self.remove_document(&path),
             UserIntent::ClearDocuments => self.clear_documents(),
             UserIntent::SetSignFormat(format) => self.set_sign_format(format),
-            UserIntent::SignDocuments { pin2 } => self.sign_documents(pin2),
+            UserIntent::SignDocuments {
+                pin2,
+                expected_serial,
+                expected_batch_revision,
+            } => self.sign_documents(pin2, expected_serial, expected_batch_revision),
             UserIntent::StartPairing { code } => self.start_pairing(&code),
             UserIntent::SetRemoteUse(on) => self.set_remote_use(on),
+            UserIntent::AcknowledgeStatus => self.acknowledge_status(),
         }
+    }
+
+    /// Clears the currently visible status banner: clears `status_message`
+    /// first (revealing any unseen `sign_result` from a mixed batch), and
+    /// clears `sign_result` when no error message is shown.
+    fn acknowledge_status(&self) {
+        self.update_state(|state| {
+            if !state.status_message.is_empty() {
+                state.status_message.clear();
+            } else {
+                state.sign_result = None;
+            }
+        });
     }
 
     /// Reads the paired phone from the store. A pairing that ends without
@@ -503,13 +526,15 @@ impl RefineIdController {
                 .as_ref()
                 .filter(|_| is_local)
                 .map(|ctx| ctx.lengths);
-            // A FINEID card here signs whatever its activation scheme;
-            // Estonian eID qualified signing lives in QSCD and is
-            // refused until QSCD support lands. The phone's card signs
-            // when the pairing grants it.
+            state.pin2_requires_change_before_signing =
+                is_local && card.pin2_requires_change_before_signing();
+            // Signing capability stays separate from temporary credential
+            // gates (`pin2_requires_change_before_signing` and the retry
+            // floor), which `window::can_sign` and `sign_documents` enforce
+            // while preserving any already-queued documents across PIN 2
+            // remediation.
             state.signature_supported = if is_local {
-                card.report.pin_reference_scheme
-                    != refineid_lib_core::auth::PinReferenceScheme::Estonian
+                true
             } else {
                 state
                     .phone
@@ -531,6 +556,7 @@ impl RefineIdController {
             state.organization_card = false;
             state.unblock_uses_activation_code = false;
             state.signature_supported = false;
+            state.pin2_requires_change_before_signing = false;
             state.pin_lengths = None;
         }
     }
@@ -693,14 +719,40 @@ impl RefineIdController {
         activation_code_bytes: PinBytes,
         new_pin1: PinBytes,
         new_pin2: PinBytes,
+        expected_serial: Option<TokenSerial>,
     ) {
-        let reader = {
+        let (reader, bound_serial) = {
             let state = self.state();
             let Some(card) = state.selected_card.and_then(|idx| state.cards.get(idx)) else {
-                self.update_state(|s| s.status_message = "No card selected for activation.".into());
+                self.update_state(|s| {
+                    s.status_message = if expected_serial.is_some() {
+                        CARD_CHANGED_MESSAGE.into()
+                    } else {
+                        "No card selected for activation.".into()
+                    };
+                });
                 return;
             };
-            card.report.reader.clone()
+            if card.source == CardSource::Local
+                && card.report.token_info.serial_number_hex.is_none()
+                && expected_serial.is_none()
+            {
+                self.update_state(|s| s.status_message = "Missing card serial number.".into());
+                return;
+            }
+            if !matches_expected_local_serial(card, expected_serial.as_ref()) {
+                self.update_state(|s| s.status_message = CARD_CHANGED_MESSAGE.into());
+                return;
+            }
+            (
+                card.report.reader.clone(),
+                card.report.token_info.serial_number_hex.clone(),
+            )
+        };
+
+        let Some(bound_serial) = bound_serial else {
+            self.update_state(|s| s.status_message = "Missing card serial number.".into());
+            return;
         };
 
         self.update_state(|s| s.busy = true);
@@ -712,6 +764,9 @@ impl RefineIdController {
                 let context =
                     refineid_client::card_manager::prepare_activation(reader_filter.as_ref())
                         .map_err(|e| e.to_string())?;
+                if context.bound_serial != render_token_serial(bound_serial) {
+                    return Err(CARD_CHANGED_MESSAGE.to_owned());
+                }
                 let activation_pin = match context.scheme {
                     ActivationScheme::PresetActivationPin => {
                         ActivationPinSeven::new(activation_code_bytes).map(ActivationCode::Seven)
@@ -765,13 +820,36 @@ impl RefineIdController {
         });
     }
 
-    fn change_pin(self: &Arc<Self>, slot: PinManageSlot, current_pin: PinBytes, new_pin: PinBytes) {
+    fn change_pin(
+        self: &Arc<Self>,
+        slot: PinManageSlot,
+        current_pin: PinBytes,
+        new_pin: PinBytes,
+        expected_serial: Option<TokenSerial>,
+    ) {
         let (reader, serial) = {
             let state = self.state();
             let Some(card) = state.selected_card.and_then(|idx| state.cards.get(idx)) else {
-                self.update_state(|s| s.status_message = "No card selected.".into());
+                self.update_state(|s| {
+                    s.status_message = if expected_serial.is_some() {
+                        CARD_CHANGED_MESSAGE.into()
+                    } else {
+                        "No card selected.".into()
+                    };
+                });
                 return;
             };
+            if card.source == CardSource::Local
+                && card.report.token_info.serial_number_hex.is_none()
+                && expected_serial.is_none()
+            {
+                self.update_state(|s| s.status_message = "Missing card serial number.".into());
+                return;
+            }
+            if !matches_expected_local_serial(card, expected_serial.as_ref()) {
+                self.update_state(|s| s.status_message = CARD_CHANGED_MESSAGE.into());
+                return;
+            }
             (
                 card.report.reader.clone(),
                 card.report.token_info.serial_number_hex.clone(),
@@ -824,13 +902,36 @@ impl RefineIdController {
         });
     }
 
-    fn reactivate_pin(self: &Arc<Self>, slot: PinManageSlot, puk: PinBytes, new_pin: PinBytes) {
+    fn reactivate_pin(
+        self: &Arc<Self>,
+        slot: PinManageSlot,
+        puk: PinBytes,
+        new_pin: PinBytes,
+        expected_serial: Option<TokenSerial>,
+    ) {
         let (reader, serial) = {
             let state = self.state();
             let Some(card) = state.selected_card.and_then(|idx| state.cards.get(idx)) else {
-                self.update_state(|s| s.status_message = "No card selected.".into());
+                self.update_state(|s| {
+                    s.status_message = if expected_serial.is_some() {
+                        CARD_CHANGED_MESSAGE.into()
+                    } else {
+                        "No card selected.".into()
+                    };
+                });
                 return;
             };
+            if card.source == CardSource::Local
+                && card.report.token_info.serial_number_hex.is_none()
+                && expected_serial.is_none()
+            {
+                self.update_state(|s| s.status_message = "Missing card serial number.".into());
+                return;
+            }
+            if !matches_expected_local_serial(card, expected_serial.as_ref()) {
+                self.update_state(|s| s.status_message = CARD_CHANGED_MESSAGE.into());
+                return;
+            }
             (
                 card.report.reader.clone(),
                 card.report.token_info.serial_number_hex.clone(),
@@ -893,30 +994,45 @@ impl RefineIdController {
         self.refresh_cards();
     }
 
-    /// Adds `paths` to the queue; the signing method becomes the one
-    /// every queued document can take.
+    /// Adds `paths` to the queue; when the queue changes, the signing method
+    /// becomes the one every queued document can take. No-op duplicate
+    /// additions preserve the current format and `batch_revision`.
     fn add_documents(&self, paths: Vec<PathBuf>) {
         self.update_state(|state| {
+            let mut changed = false;
             for p in paths {
                 if !state.pdf_documents.contains(&p) {
                     state.pdf_documents.push(p);
+                    changed = true;
                 }
             }
+            if !changed {
+                return;
+            }
             state.sign_format = SignFormat::shared(&state.pdf_documents);
+            state.batch_revision = state.batch_revision.wrapping_add(1);
         });
     }
 
     fn remove_document(&self, path: &Path) {
         self.update_state(|state| {
+            let before = state.pdf_documents.len();
             state.pdf_documents.retain(|document| document != path);
+            if state.pdf_documents.len() == before {
+                return;
+            }
             state.sign_format = SignFormat::shared(&state.pdf_documents);
+            state.batch_revision = state.batch_revision.wrapping_add(1);
         });
     }
 
     fn clear_documents(&self) {
         self.update_state(|state| {
-            state.pdf_documents.clear();
-            state.sign_format = SignFormat::Pades;
+            if !state.pdf_documents.is_empty() || state.sign_format != SignFormat::Pades {
+                state.pdf_documents.clear();
+                state.sign_format = SignFormat::Pades;
+                state.batch_revision = state.batch_revision.wrapping_add(1);
+            }
         });
     }
 
@@ -924,22 +1040,66 @@ impl RefineIdController {
     /// takes only the package.
     fn set_sign_format(&self, format: SignFormat) {
         self.update_state(|state| {
-            if SignFormat::shared(&state.pdf_documents) == SignFormat::Pades {
+            if SignFormat::shared(&state.pdf_documents) == SignFormat::Pades
+                && state.sign_format != format
+            {
                 state.sign_format = format;
+                state.batch_revision = state.batch_revision.wrapping_add(1);
             }
         });
     }
 
-    fn sign_documents(self: &Arc<Self>, pin2: Option<PinBytes>) {
+    fn sign_documents(
+        self: &Arc<Self>,
+        pin2: Option<PinBytes>,
+        expected_serial: Option<TokenSerial>,
+        expected_batch_revision: Option<u64>,
+    ) {
         let (source, reader, serial, documents, format, phone) = {
             let state = self.state();
-            if !state.signature_supported {
+            if state.busy {
                 return;
             }
             let Some(card) = state.selected_card.and_then(|idx| state.cards.get(idx)) else {
-                self.update_state(|s| s.status_message = "No card selected for signing.".into());
+                self.update_state(|s| {
+                    s.status_message = if expected_serial.is_some() {
+                        CARD_CHANGED_MESSAGE.into()
+                    } else {
+                        "No card selected for signing.".into()
+                    };
+                });
                 return;
             };
+            if !matches_expected_local_serial(card, expected_serial.as_ref()) {
+                self.update_state(|s| s.status_message = CARD_CHANGED_MESSAGE.into());
+                return;
+            }
+            if expected_batch_revision.is_some_and(|rev| rev != state.batch_revision) {
+                self.update_state(|s| s.status_message = BATCH_CHANGED_MESSAGE.into());
+                return;
+            }
+            if state.pin2_requires_change_before_signing {
+                self.update_state(|s| {
+                    s.status_message = crate::window::CHANGE_PIN2_BEFORE_SIGNING.into();
+                });
+                return;
+            }
+            if !state.signature_supported {
+                self.update_state(|s| {
+                    s.status_message = "Signing is not available for the selected card.".into();
+                });
+                return;
+            }
+            if state.pdf_documents.is_empty() {
+                self.update_state(|s| s.status_message = "No documents queued for signing.".into());
+                return;
+            }
+            if !crate::window::can_sign(&state) {
+                self.update_state(|s| {
+                    s.status_message = "Signing is currently unavailable for this card.".into();
+                });
+                return;
+            }
             (
                 card.source,
                 card.report.reader.clone(),
@@ -967,14 +1127,10 @@ impl RefineIdController {
             return;
         };
 
-        if documents.is_empty() {
-            self.update_state(|s| s.status_message = "No documents queued for signing.".into());
-            return;
-        }
-
         let can = *self.can.lock().expect("mutex lock");
         self.update_state(|s| {
             s.busy = true;
+            s.signing = true;
             s.status_message.clear();
             s.sign_result = None;
         });
@@ -1033,7 +1189,11 @@ impl RefineIdController {
                 results.push((batch.clone(), res));
             }
 
+            let any_failed = results.iter().any(|(_, outcome)| outcome.is_err());
             controller.show_sign_outcome(&results);
+            if any_failed {
+                controller.refresh_cards();
+            }
         });
     }
 
@@ -1043,6 +1203,7 @@ impl RefineIdController {
     fn show_sign_outcome(&self, results: &[(Vec<PathBuf>, SignOutcome)]) {
         self.update_state(|s| {
             s.busy = false;
+            s.signing = false;
             let mut signed = Vec::new();
             let mut failed = Vec::new();
             for (batch, result) in results {
@@ -1058,12 +1219,16 @@ impl RefineIdController {
                 }
             }
             if !signed.is_empty() {
+                let before = s.pdf_documents.len();
                 s.pdf_documents.retain(|document| {
                     !results
                         .iter()
                         .any(|(batch, result)| result.is_ok() && batch.contains(document))
                 });
-                s.sign_format = SignFormat::shared(&s.pdf_documents);
+                if s.pdf_documents.len() != before {
+                    s.sign_format = SignFormat::shared(&s.pdf_documents);
+                    s.batch_revision = s.batch_revision.wrapping_add(1);
+                }
             }
             s.sign_result = (!signed.is_empty()).then(|| signed.join("\n"));
             s.status_message = failed.join("\n");
@@ -1084,6 +1249,7 @@ impl RefineIdController {
         }
         self.update_state(|s| {
             s.busy = true;
+            s.signing = true;
             s.status_message.clear();
             s.sign_result = None;
         });
@@ -1130,7 +1296,11 @@ impl RefineIdController {
                     vec![(batches.concat(), Err(failure.to_string()))]
                 }
             };
+            let any_failed = results.iter().any(|(_, outcome)| outcome.is_err());
             controller.show_sign_outcome(&results);
+            if any_failed {
+                controller.refresh_cards();
+            }
         });
     }
 
@@ -1200,8 +1370,37 @@ impl RefineIdController {
 
 /// The line for a typed code that is no pairing code.
 const PAIRING_CODE_INVALID: &str = "The pairing code is invalid";
+/// Status message shown when a credential-bearing intent targets a card that
+/// was replaced before submission.
+const CARD_CHANGED_MESSAGE: &str = "The card changed while the PIN was entered.";
+/// Status message shown when the document queue or format changed while the
+/// modal Signature PIN 2 prompt was open.
+const BATCH_CHANGED_MESSAGE: &str = "The queued documents changed while the PIN was entered.";
 /// The pause between rounds of certificate fetches.
 const PHONE_WATCH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Whether `card` matches `expected_serial` (if supplied) as a local card.
+fn matches_expected_local_serial(
+    card: &ManagedCard,
+    expected_serial: Option<&TokenSerial>,
+) -> bool {
+    match card.source {
+        CardSource::Phone => expected_serial.is_none(),
+        CardSource::Local => {
+            let Some(expected) = expected_serial else {
+                return false;
+            };
+            let current_serial = card
+                .report
+                .token_info
+                .serial_number_hex
+                .as_ref()
+                .map(|serial| render_token_serial(serial.clone()));
+            let expected_rendered = render_token_serial(expected.clone());
+            current_serial.as_ref() == Some(&expected_rendered)
+        }
+    }
+}
 
 /// The status line after a typed code paired with no phone. It names no
 /// phone: none has authenticated itself before a code is accepted.
@@ -1904,5 +2103,300 @@ mod tests {
         assert!(is_predictable_pin(b"1234"));
         assert!(is_predictable_pin(b"1111"));
         assert!(!is_predictable_pin(b"2719"));
+    }
+
+    fn local_test_card(
+        reader: &str,
+        serial: &str,
+        scheme: refineid_lib_core::auth::PinReferenceScheme,
+        pin2_changed: Option<bool>,
+    ) -> ManagedCard {
+        let token_info = refineid_lib_core::pkcs15::TokenInfo {
+            serial_number_hex: Some(TokenSerial::new(serial.to_owned())),
+            ..Default::default()
+        };
+        let tries = PinRetries::from_nibble(scheme.pin_retry_limit()).expect("retry nibble");
+        ManagedCard {
+            source: CardSource::Local,
+            report: CardCheckReport {
+                reader: reader.to_owned(),
+                identity: CredentialIdentity::new(),
+                atr_hex: "3b00".to_owned(),
+                token_info,
+                card_access: refineid_lib_core::card_access::CardAccess::default(),
+                certs: Vec::new(),
+                pin_reference_scheme: scheme,
+                pin1: Some(PinStatus::Remaining(tries)),
+                pin2: Some(PinStatus::Remaining(tries)),
+                puk: None,
+                pin1_policy: None,
+                pin2_policy: None,
+                puk_policy: None,
+                pin1_changed: Some(true),
+                pin2_changed,
+                emrtd: None,
+                emrtd_error: None,
+            },
+            activation_context: None,
+        }
+    }
+
+    #[test]
+    fn sign_documents_refuses_when_selected_card_swapped_before_submission() {
+        let controller = RefineIdController::new(|_| {});
+        let card_a = local_test_card(
+            "Synthetic Reader A",
+            "434152442d41",
+            refineid_lib_core::auth::PinReferenceScheme::Citizen,
+            Some(true),
+        );
+        let card_b = local_test_card(
+            "Synthetic Reader B",
+            "434152442d42",
+            refineid_lib_core::auth::PinReferenceScheme::Citizen,
+            Some(true),
+        );
+        controller.replace_cards(vec![card_a]);
+        let serial_a = controller.state().card_serial.expect("card A serial");
+        controller.handle_intent(UserIntent::AddDocuments(vec![PathBuf::from(
+            "/documents/report.pdf",
+        )]));
+
+        // Card A is replaced directly by eligible Card B before the prompt submits.
+        let batch_rev = controller.state().batch_revision;
+        controller.replace_cards(vec![card_b]);
+        let pin2 = PinBytes::new(b"123456".to_vec()).expect("valid test PIN2");
+        controller.handle_intent(UserIntent::SignDocuments {
+            pin2: Some(pin2),
+            expected_serial: Some(serial_a.clone()),
+            expected_batch_revision: Some(batch_rev),
+        });
+        let state = controller.state();
+        assert!(!state.busy, "card swap never starts a signing thread");
+        assert!(!state.signing);
+        assert_eq!(state.status_message, CARD_CHANGED_MESSAGE);
+
+        // PIN management and activation intents also refuse when bound to Card A
+        // after Card B took over, without touching PC/SC.
+        let pin1 = PinBytes::new(b"2719".to_vec()).expect("valid test PIN1");
+        let new_pin1 = PinBytes::new(b"3842".to_vec()).expect("valid test new PIN1");
+        let new_pin2 = PinBytes::new(b"384251".to_vec()).expect("valid test new PIN2");
+        let puk = PinBytes::new(b"27194638".to_vec()).expect("valid test PUK");
+        controller.handle_intent(UserIntent::ChangePin {
+            slot: PinManageSlot::Pin1,
+            current_pin: pin1.clone(),
+            new_pin: new_pin1.clone(),
+            expected_serial: Some(serial_a.clone()),
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        controller.handle_intent(UserIntent::ReactivatePin {
+            slot: PinManageSlot::Pin2,
+            puk: puk.clone(),
+            new_pin: new_pin2.clone(),
+            expected_serial: Some(serial_a.clone()),
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        controller.handle_intent(UserIntent::ActivateCard {
+            activation_code: puk,
+            new_pin1,
+            new_pin2,
+            expected_serial: Some(serial_a),
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+    }
+
+    #[test]
+    fn sign_documents_refuses_when_batch_or_format_changes_during_prompt() {
+        let controller = RefineIdController::new(|_| {});
+        let card = local_test_card(
+            "Synthetic Reader",
+            "434152442d41",
+            refineid_lib_core::auth::PinReferenceScheme::Citizen,
+            Some(true),
+        );
+        controller.replace_cards(vec![card]);
+        let serial = controller.state().card_serial.expect("card serial");
+        controller.handle_intent(UserIntent::AddDocuments(vec![PathBuf::from(
+            "/documents/first.pdf",
+        )]));
+        let opened_rev = controller.state().batch_revision;
+
+        // Format changes while the modal PIN 2 prompt is open.
+        controller.handle_intent(UserIntent::SetSignFormat(SignFormat::AsicE));
+        let pin2 = PinBytes::new(b"123456".to_vec()).expect("valid test PIN2");
+        controller.handle_intent(UserIntent::SignDocuments {
+            pin2: Some(pin2.clone()),
+            expected_serial: Some(serial.clone()),
+            expected_batch_revision: Some(opened_rev),
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, BATCH_CHANGED_MESSAGE);
+
+        // Queue changes while a second prompt is open.
+        let second_rev = controller.state().batch_revision;
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        controller.handle_intent(UserIntent::AddDocuments(vec![PathBuf::from(
+            "/documents/second.pdf",
+        )]));
+        controller.handle_intent(UserIntent::SignDocuments {
+            pin2: Some(pin2),
+            expected_serial: Some(serial),
+            expected_batch_revision: Some(second_rev),
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, BATCH_CHANGED_MESSAGE);
+    }
+
+    #[test]
+    fn queued_documents_and_format_survive_estonian_initial_pin2_remediation() {
+        let controller = RefineIdController::new(|_| {});
+        let report = PathBuf::from("/documents/report.pdf");
+        controller.handle_intent(UserIntent::AddDocuments(vec![report.clone()]));
+        controller.handle_intent(UserIntent::SetSignFormat(SignFormat::AsicE));
+        assert_eq!(controller.state().sign_format, SignFormat::AsicE);
+
+        // Inserting an EstEID 2025 card with unchanged initial PIN 2 hides signing
+        // without discarding the user's queued files or chosen format.
+        let unchanged = local_test_card(
+            "Synthetic Reader",
+            "454532303235",
+            refineid_lib_core::auth::PinReferenceScheme::Estonian,
+            Some(false),
+        );
+        controller.replace_cards(vec![unchanged]);
+        let state = controller.state();
+        assert!(state.pin2_requires_change_before_signing);
+        assert!(!crate::window::can_sign(&state));
+        assert_eq!(state.pdf_documents, vec![report.clone()]);
+        assert_eq!(state.sign_format, SignFormat::AsicE);
+
+        // Once PIN 2 is changed, the preserved queue and format are immediately ready.
+        let changed = local_test_card(
+            "Synthetic Reader",
+            "454532303235",
+            refineid_lib_core::auth::PinReferenceScheme::Estonian,
+            Some(true),
+        );
+        controller.replace_cards(vec![changed]);
+        let state = controller.state();
+        assert!(!state.pin2_requires_change_before_signing);
+        assert!(crate::window::can_sign(&state));
+        assert_eq!(state.pdf_documents, vec![report]);
+        assert_eq!(state.sign_format, SignFormat::AsicE);
+    }
+
+    #[test]
+    fn acknowledging_mixed_batch_error_reveals_sign_result_and_survives_refresh() {
+        let controller = RefineIdController::new(|_| {});
+        let first = PathBuf::from("/documents/first.pdf");
+        let second = PathBuf::from("/documents/second.pdf");
+        controller.handle_intent(UserIntent::AddDocuments(vec![
+            first.clone(),
+            second.clone(),
+        ]));
+        controller.show_sign_outcome(&[
+            (vec![first], Ok(None)),
+            (vec![second], Err("PIN rejected".to_owned())),
+        ]);
+
+        // Refreshing cards after a partial failure must not erase either banner.
+        controller.apply_inspection(&[], Inspection::Cards(Vec::new()));
+        let after_refresh = controller.state();
+        assert_eq!(after_refresh.status_message, "second.pdf: PIN rejected");
+        assert_eq!(
+            after_refresh.sign_result.as_deref(),
+            Some("first.pdf signed")
+        );
+
+        // First acknowledgement clears the displayed error, revealing the unseen success.
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        let after_first_ack = controller.state();
+        assert!(after_first_ack.status_message.is_empty());
+        assert_eq!(
+            after_first_ack.sign_result.as_deref(),
+            Some("first.pdf signed")
+        );
+
+        // Second acknowledgement clears the success banner.
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        let after_second_ack = controller.state();
+        assert!(after_second_ack.status_message.is_empty());
+        assert!(after_second_ack.sign_result.is_none());
+    }
+
+    #[test]
+    fn missing_expected_serial_is_refused_for_local_credential_intents() {
+        let controller = RefineIdController::new(|_| {});
+        let card = local_test_card(
+            "Reader A",
+            "454532303235",
+            refineid_lib_core::auth::PinReferenceScheme::Citizen,
+            Some(true),
+        );
+        controller.replace_cards(vec![card]);
+        controller.handle_intent(UserIntent::AddDocuments(vec![PathBuf::from(
+            "/documents/report.pdf",
+        )]));
+
+        let pin = PinBytes::new(b"123456".to_vec()).expect("valid PIN");
+        let new_pin = PinBytes::new(b"654321".to_vec()).expect("valid new PIN");
+        let puk = PinBytes::new(b"27194638".to_vec()).expect("valid PUK");
+
+        controller.handle_intent(UserIntent::SignDocuments {
+            pin2: Some(pin.clone()),
+            expected_serial: None,
+            expected_batch_revision: Some(controller.state().batch_revision),
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        controller.handle_intent(UserIntent::ChangePin {
+            slot: PinManageSlot::Pin1,
+            current_pin: pin,
+            new_pin: new_pin.clone(),
+            expected_serial: None,
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        controller.handle_intent(UserIntent::ReactivatePin {
+            slot: PinManageSlot::Pin2,
+            puk,
+            new_pin,
+            expected_serial: None,
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+    }
+
+    #[test]
+    fn noop_queue_edits_preserve_explicit_asice_format_and_batch_revision() {
+        let controller = RefineIdController::new(|_| {});
+        let report = PathBuf::from("/documents/report.pdf");
+        controller.handle_intent(UserIntent::AddDocuments(vec![report.clone()]));
+        controller.handle_intent(UserIntent::SetSignFormat(SignFormat::AsicE));
+        let rev = controller.state().batch_revision;
+        assert_eq!(controller.state().sign_format, SignFormat::AsicE);
+
+        // Adding a duplicate PDF must not flip format back to PAdES or bump revision.
+        controller.handle_intent(UserIntent::AddDocuments(vec![report]));
+        assert_eq!(controller.state().sign_format, SignFormat::AsicE);
+        assert_eq!(controller.state().batch_revision, rev);
+
+        // Removing an absent path is also a complete no-op.
+        controller.handle_intent(UserIntent::RemoveDocument(PathBuf::from(
+            "/documents/not-in-queue.pdf",
+        )));
+        assert_eq!(controller.state().sign_format, SignFormat::AsicE);
+        assert_eq!(controller.state().batch_revision, rev);
     }
 }
