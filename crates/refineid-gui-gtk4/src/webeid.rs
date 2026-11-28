@@ -23,6 +23,8 @@ use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -36,7 +38,7 @@ use refineid_client::webeid::{
     execute_sign, handshake_message, inspect_for_command, read_native_message,
     signing_certificate_response, write_native_message,
 };
-use refineid_lib_core::auth::{PinReferenceScheme, PinSlot};
+use refineid_lib_core::auth::{CardPinLengths, PinReferenceScheme, PinSlot};
 use refineid_lib_core::pin::PinBytes;
 use refineid_lib_pcsc::PcscBackend;
 use serde_json::{Value, json};
@@ -50,35 +52,35 @@ const DIALOG_MARGIN: i32 = 20;
 const DIALOG_SPACING: i32 = 12;
 /// Horizontal spacing between action buttons.
 const BUTTON_SPACING: i32 = 8;
-/// Minimum PIN 1 digit count (FINEID and EstEID).
-const MIN_PIN1_DIGITS: usize = 4;
-/// Minimum EstEID Signature PIN 2 digit count.
-const MIN_ESTONIAN_PIN2_DIGITS: usize = 5;
-/// Minimum FINEID Signature PIN 2 digit count.
-const MIN_FINEID_PIN2_DIGITS: usize = 6;
-/// Maximum PIN digits accepted in the masked entry field.
-const MAX_PIN_DIGITS: usize = 12;
+/// Fallback minimum PIN digits when card profile returns no range.
+const FALLBACK_MIN_PIN_DIGITS: usize = 4;
+/// Fallback maximum PIN digits when card profile returns no range.
+const FALLBACK_MAX_PIN_DIGITS: usize = 12;
 /// Minimum descriptor number used when duplicating stdout away from fd 0..2.
 const PRIVATE_STDOUT_MIN_FD: i32 = 3;
 /// Worker-thread / disconnect polling interval on the GTK main loop.
 const WORKER_POLL: Duration = Duration::from_millis(30);
 
 /// Duplicate fd 1 into a private `O_CLOEXEC` file and redirect fd 1 to stderr
-/// so stray C-library / GLib writes to stdout can never corrupt JSON frames.
+/// (or `/dev/null` if fd 2 is closed) so stray C-library / GLib writes to
+/// stdout can never corrupt JSON frames.
 fn claim_private_stdout() -> io::Result<File> {
     let duped = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdout(), PRIVATE_STDOUT_MIN_FD)
         .map_err(io::Error::from)?;
-    rustix::stdio::dup2_stdout(rustix::stdio::stderr()).map_err(io::Error::from)?;
-    glib::log_writer_default_set_use_stderr(true);
+    if rustix::stdio::dup2_stdout(rustix::stdio::stderr()).is_err() {
+        let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+        rustix::stdio::dup2_stdout(&devnull).map_err(io::Error::from)?;
+    }
     Ok(File::from(duped))
 }
 
-const fn min_pin_digits(scheme: PinReferenceScheme, slot: PinSlot) -> usize {
-    match (scheme, slot) {
-        (_, PinSlot::Pin1) => MIN_PIN1_DIGITS,
-        (PinReferenceScheme::Estonian, PinSlot::Pin2) => MIN_ESTONIAN_PIN2_DIGITS,
-        (_, PinSlot::Pin2) => MIN_FINEID_PIN2_DIGITS,
-    }
+fn pin_digit_bounds(scheme: PinReferenceScheme, slot: PinSlot) -> (usize, usize) {
+    CardPinLengths::not_listed(scheme)
+        .slot(slot)
+        .accepted()
+        .map_or((FALLBACK_MIN_PIN_DIGITS, FALLBACK_MAX_PIN_DIGITS), |r| {
+            (r.min(), r.max())
+        })
 }
 
 /// Run the native messaging host for one browser request over stdin/stdout.
@@ -112,20 +114,51 @@ pub fn run_web_eid() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn spawn_stdin_disconnect_watcher() -> mpsc::Receiver<bool> {
-    let (tx, rx) = mpsc::channel();
+/// Shared state flipped immediately by the background stdin watcher thread when
+/// the browser closes stdin or sends a `quit` frame.
+#[derive(Clone, Default)]
+struct BrowserCancelState {
+    closed: Arc<AtomicBool>,
+    is_quit: Arc<AtomicBool>,
+}
+
+impl BrowserCancelState {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn cancel_response(&self) -> Value {
+        if self.is_quit.load(Ordering::Acquire) {
+            json!({})
+        } else {
+            WebEidError::user_cancelled().to_json_value()
+        }
+    }
+}
+
+fn spawn_stdin_disconnect_watcher() -> BrowserCancelState {
+    let state = BrowserCancelState::default();
+    let bg = state.clone();
+    // Consumes any subsequent stdin frame while the prompt is open; a `quit`
+    // frame yields `{}` and EOF / unexpected frames cancel cleanly.
     let _ = std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         let is_quit = matches!(
             read_native_message(&mut stdin),
             Ok(Some(WebEidCommand::Quit))
         );
-        let _ = tx.send(is_quit);
+        bg.is_quit.store(is_quit, Ordering::Release);
+        bg.closed.store(true, Ordering::Release);
     });
-    rx
+    state
 }
 
 fn run_gtk_prompt(command: WebEidCommand, preview: WebEidCardPreview) -> Value {
+    if gtk4::init().is_err() {
+        return WebEidError::fatal("Could not initialize graphical display for Web eID prompt")
+            .to_json_value();
+    }
+
     let outcome: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
     let activated: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let worker_handle: Rc<RefCell<Option<JoinHandle<()>>>> = Rc::new(RefCell::new(None));
@@ -192,7 +225,7 @@ fn build_prompt_window(
         WebEidCommand::Quit => return,
     };
 
-    let min_digits = min_pin_digits(preview.scheme, preview.pin_slot);
+    let (min_digits, max_digits) = pin_digit_bounds(preview.scheme, preview.pin_slot);
 
     let window = gtk4::ApplicationWindow::builder()
         .application(app)
@@ -280,55 +313,40 @@ fn build_prompt_window(
         let confirm_for_change = confirm_btn.clone();
         let busy_for_change = Rc::clone(&busy);
         entry.connect_changed(move |e| {
-            let len = usize::from(e.text_length());
-            if len < min_digits || len > MAX_PIN_DIGITS {
-                confirm_for_change.set_sensitive(false);
-                return;
-            }
             let text = e.text();
-            let all_digits = text.bytes().all(|b| b.is_ascii_digit());
-            confirm_for_change.set_sensitive(!busy_for_change.get() && all_digits);
+            let valid = (min_digits..=max_digits).contains(&text.len())
+                && text.bytes().all(|b| b.is_ascii_digit());
+            confirm_for_change.set_sensitive(!busy_for_change.get() && valid);
         });
     }
 
     // Watch for browser disconnect or `quit` while waiting for user input.
-    let disconnect_rx = spawn_stdin_disconnect_watcher();
+    let browser_cancel = spawn_stdin_disconnect_watcher();
     {
         let win_watch = window.clone();
         let out_watch = Rc::clone(&outcome);
         let busy_watch = Rc::clone(&busy);
         let pin_watch = pin_entry.clone();
-        let mut pending_disconnect: Option<bool> = None;
+        let cancel_watch = browser_cancel.clone();
         glib::timeout_add_local(WORKER_POLL, move || {
             if out_watch.borrow().is_some() {
                 return glib::ControlFlow::Break;
             }
-            if pending_disconnect.is_none() {
-                match disconnect_rx.try_recv() {
-                    Ok(is_quit) => pending_disconnect = Some(is_quit),
-                    Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                    Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
-                }
+            if !cancel_watch.is_closed() {
+                return glib::ControlFlow::Continue;
             }
-            if let Some(is_quit) = pending_disconnect {
-                if busy_watch.get() {
-                    return glib::ControlFlow::Continue;
-                }
-                if let Some(e) = &pin_watch {
-                    e.set_text("");
-                }
-                let mut slot = out_watch.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(if is_quit {
-                        json!({})
-                    } else {
-                        WebEidError::user_cancelled().to_json_value()
-                    });
-                }
-                win_watch.close();
-                return glib::ControlFlow::Break;
+            if busy_watch.get() {
+                return glib::ControlFlow::Continue;
             }
-            glib::ControlFlow::Continue
+            if let Some(e) = &pin_watch {
+                e.set_text("");
+            }
+            let mut slot = out_watch.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(cancel_watch.cancel_response());
+            }
+            win_watch.close();
+            glib::ControlFlow::Break
         });
     }
 
@@ -396,8 +414,17 @@ fn build_prompt_window(
         let cancel = cancel_btn.clone();
         let spin = spinner.clone();
         let status = status_label.clone();
+        let cancel_submit = browser_cancel.clone();
         move || {
             if busy_flag.get() {
+                return;
+            }
+            if cancel_submit.is_closed() {
+                if let Some(e) = &entry_opt {
+                    e.set_text("");
+                }
+                *out.borrow_mut() = Some(cancel_submit.cancel_response());
+                win.close();
                 return;
             }
             if matches!(cmd.as_ref(), WebEidCommand::GetSigningCertificate { .. }) {
@@ -408,9 +435,9 @@ fn build_prompt_window(
             let Some(entry) = &entry_opt else {
                 return;
             };
-            let raw_bytes = Zeroizing::new(entry.text().as_bytes().to_vec());
+            let mut raw_bytes = Zeroizing::new(entry.text().as_bytes().to_vec());
             entry.set_text("");
-            let Ok(pin) = PinBytes::new((*raw_bytes).clone()) else {
+            let Ok(pin) = PinBytes::new(std::mem::take(&mut *raw_bytes)) else {
                 status.set_text("PIN length is invalid.");
                 status.set_visible(true);
                 return;
@@ -430,7 +457,12 @@ fn build_prompt_window(
             let (tx, rx) = mpsc::channel();
             let cmd_bg = (*cmd).clone();
             let prev_bg = (*prev).clone();
+            let cancel_bg = cancel_submit.clone();
             let handle = std::thread::spawn(move || {
+                if cancel_bg.is_closed() {
+                    let _ = tx.send(Err(WebEidError::user_cancelled()));
+                    return;
+                }
                 let res = match cmd_bg {
                     WebEidCommand::Authenticate {
                         origin,
@@ -462,6 +494,7 @@ fn build_prompt_window(
             let cancel_poll = cancel.clone();
             let spin_poll = spin.clone();
             let status_poll = status.clone();
+            let browser_cancel_poll = cancel_submit.clone();
             glib::timeout_add_local(WORKER_POLL, move || match rx.try_recv() {
                 Ok(result) => {
                     if let Some(h) = worker_poll.borrow_mut().take() {
@@ -471,6 +504,12 @@ fn build_prompt_window(
                     spin_poll.set_visible(false);
                     busy_poll.set(false);
                     win_poll.set_deletable(true);
+                    if browser_cancel_poll.is_closed() {
+                        *out_poll.borrow_mut() = Some(browser_cancel_poll.cancel_response());
+                        win_poll.close();
+                        let _ = hold_poll.borrow_mut().take();
+                        return glib::ControlFlow::Break;
+                    }
                     match result {
                         Ok(WebEidExecutionOutcome::Succeeded(val)) => {
                             *out_poll.borrow_mut() = Some(val);

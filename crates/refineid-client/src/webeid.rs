@@ -151,8 +151,13 @@ impl WebEidOrigin {
             let Some((ipv6, tail)) = rest.split_once(']') else {
                 return Err(WebEidError::invalid_argument("Malformed bracketed host"));
             };
-            if ipv6.parse::<Ipv6Addr>().is_err() {
+            let Ok(addr) = ipv6.parse::<Ipv6Addr>() else {
                 return Err(WebEidError::invalid_argument("Invalid IPv6 host in origin"));
+            };
+            if ipv6 != addr.to_string() {
+                return Err(WebEidError::invalid_argument(
+                    "Non-canonical IPv6 host in origin",
+                ));
             }
             if let Some(port) = tail.strip_prefix(':') {
                 validate_port(port)?;
@@ -834,7 +839,11 @@ where
         preview.discovered_aid.as_ref(),
     )?;
 
-    if let Some(outcome) = verify_card_pin(&mut transport, PinSlot::Pin1, preview.scheme, pin)? {
+    let mut reset_guard = ResetOnDrop::armed(&mut transport);
+    if let Some(outcome) =
+        verify_card_pin(reset_guard.transport, PinSlot::Pin1, preview.scheme, pin)?
+    {
+        reset_guard.disarm();
         return Ok(outcome);
     }
 
@@ -844,21 +853,16 @@ where
         WebEidHashFunction::Sha384 => Sha384::of(&signed_payload).as_bytes().to_vec(),
         WebEidHashFunction::Sha512 => Sha512::of(&signed_payload).as_bytes().to_vec(),
     };
-    let raw_sig = match sign_and_verify_digest(
-        &mut transport,
+    let raw_sig = sign_and_verify_digest(
+        reset_guard.transport,
         preview.key_ref,
         preview.scheme,
         preview.key_profile,
         hash_function,
         &digest,
         &cert,
-    ) {
-        Ok(sig) => sig,
-        Err(err) => {
-            transport.reset_after_verify();
-            return Err(err);
-        }
-    };
+    )?;
+    drop(reset_guard);
 
     Ok(WebEidExecutionOutcome::Succeeded(json!({
         "unverifiedCertificate": refineid_doc_sign::base64::encode(&preview.cert_der),
@@ -871,7 +875,7 @@ where
 
 /// Execute Web eID `sign` over a pre-computed `hash` inside an atomic
 /// `PinSequence` transaction, re-verifying serial + certificate before `VERIFY`
-/// and resetting card security state on any failure after `VERIFY`.
+/// and resetting card security state when the guard drops.
 pub fn execute_sign<B>(
     backend: &B,
     preview: &WebEidCardPreview,
@@ -909,30 +913,57 @@ where
         preview.discovered_aid.as_ref(),
     )?;
 
-    if let Some(outcome) = verify_card_pin(&mut transport, PinSlot::Pin2, preview.scheme, pin)? {
+    let mut reset_guard = ResetOnDrop::armed(&mut transport);
+    if let Some(outcome) =
+        verify_card_pin(reset_guard.transport, PinSlot::Pin2, preview.scheme, pin)?
+    {
+        reset_guard.disarm();
         return Ok(outcome);
     }
 
-    let raw_sig = match sign_and_verify_digest(
-        &mut transport,
+    let raw_sig = sign_and_verify_digest(
+        reset_guard.transport,
         preview.key_ref,
         preview.scheme,
         preview.key_profile,
         hash_function,
         hash,
         &cert,
-    ) {
-        Ok(sig) => sig,
-        Err(err) => {
-            transport.reset_after_verify();
-            return Err(err);
-        }
-    };
+    )?;
+    drop(reset_guard);
 
     Ok(WebEidExecutionOutcome::Succeeded(json!({
         "signature": refineid_doc_sign::base64::encode(&raw_sig),
         "signatureAlgorithm": preview.key_profile.signature_algorithm_json(hash_function),
     })))
+}
+
+/// RAII guard that resets card security state after a `VERIFY` attempt on
+/// success, error, transport failure, or unwind.
+struct ResetOnDrop<'a, T: WebEidTransport> {
+    transport: &'a mut T,
+    armed: bool,
+}
+
+impl<'a, T: WebEidTransport> ResetOnDrop<'a, T> {
+    fn armed(transport: &'a mut T) -> Self {
+        Self {
+            transport,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T: WebEidTransport> Drop for ResetOnDrop<'_, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.transport.reset_after_verify();
+        }
+    }
 }
 
 fn verify_card_unchanged<T: CardTransport>(
@@ -943,10 +974,20 @@ fn verify_card_unchanged<T: CardTransport>(
     if read_live_serial(transport)? != preview.serial {
         return Err(WebEidError::fatal("Card changed during PIN entry"));
     }
-    let (live_cert, _, _) = resolve_credential(transport, is_signing, preview.scheme)?;
-    if live_cert != preview.cert_der {
+    let live_scheme = transport
+        .resolve_pin_reference_scheme()
+        .map_err(|_| WebEidError::fatal("Could not determine card PIN scheme"))?;
+    if live_scheme != preview.scheme {
+        return Err(WebEidError::fatal("Card profile changed during PIN entry"));
+    }
+    let (live_cert, live_key_ref, live_aid) =
+        resolve_credential(transport, is_signing, live_scheme)?;
+    if live_cert != preview.cert_der
+        || live_key_ref != preview.key_ref
+        || live_aid != preview.discovered_aid
+    {
         return Err(WebEidError::fatal(
-            "Card certificate changed during PIN entry",
+            "Card credential changed during PIN entry",
         ));
     }
     Ok(())
