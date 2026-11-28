@@ -327,9 +327,16 @@ fn auth_to_card_pin(e: AuthError<impl fmt::Display>) -> CardPinError {
         AuthError::Transport(t) => CardPinError::Transport(format!("{t}")),
         AuthError::PinPolicy(r) => CardPinError::PinPolicy(r),
         AuthError::RetryFloor(refusal) => CardPinError::RetryFloor(refusal),
-        AuthError::Pin2ChangeRequired => CardPinError::Transport(
-            "unexpected PIN 2 verification precondition during PIN management".to_owned(),
-        ),
+        AuthError::Pin2ChangeRequired => {
+            debug_assert!(
+                false,
+                "Pin2ChangeRequired is only produced by PIN 2 VERIFY, never PIN management"
+            );
+            CardPinError::Transport(
+                "internal: unexpected PIN 2 verification precondition during PIN management"
+                    .to_owned(),
+            )
+        }
         AuthError::UnsupportedSlot { scheme, slot } => {
             CardPinError::Transport(format!("{slot:?} is not supported under {scheme:?}"))
         }

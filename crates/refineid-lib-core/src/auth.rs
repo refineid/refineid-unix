@@ -1376,29 +1376,39 @@ mod tests {
 
     #[test]
     fn estonian_pin2_verify_refuses_unchanged_df2f_and_allows_change_and_unblock() {
-        const GET_DATA_LC: u8 = 0x05;
+        // Independent EstEID 2025 specification bytes (GED24035_015 §3.1/§7.8.1/§8.3.4)
+        // so wire assertions do not tautologically reuse implementation constants.
+        const SPEC_GET_DATA_LC: u8 = 0x05;
+        const SPEC_ESTONIAN_PIN2_REF: u8 = 0x82;
+        const SPEC_ESTONIAN_PAD: u8 = 0x00;
+        const SPEC_ESTONIAN_BLOCK_LEN: usize = 12;
+        const SPEC_ESTONIAN_SINGLE_LC: u8 = 0x0C;
+        const SPEC_ESTONIAN_PAIR_LC: u8 = 0x18;
         const PIN_CHANGED_TAG_HI: u8 = 0xDF;
         const PIN_CHANGED_TAG_LO: u8 = 0x2F;
         const PIN_CHANGED_LEN: u8 = 0x01;
         const FLAG_UNCHANGED: u8 = 0x00;
         const FLAG_CHANGED: u8 = 0x01;
+        assert_eq!(
+            PUK_STORED_LENGTH + PIN2_STORED_LENGTH,
+            usize::from(SPEC_ESTONIAN_PAIR_LC)
+        );
         let lengths = CardPinLengths::not_listed(PinReferenceScheme::Estonian);
         let pin = pb(b"12345");
         let new_pin = pb(b"54321");
         let puk = pb(b"12345678");
-        // Hard-coded EstEID 2025 GET DATA wire bytes (`00 CB 00 FF 05 A0 03 83 01 82 00`)
-        // so the test independently validates the query APDU without calling the builder.
+        // Hard-coded EstEID 2025 GET DATA wire bytes (`00 CB 00 FF 05 A0 03 83 01 82 00`).
         let get_data = vec![
             PLAIN_CLASS,
             GET_DATA_INS,
             GET_DATA_P1,
             GET_DATA_P2,
-            GET_DATA_LC,
+            SPEC_GET_DATA_LC,
             PIN_CONTAINER_TEMPLATE_TAG,
             PIN_CONTAINER_TEMPLATE_LEN,
             PIN_CONTAINER_REF_TAG,
             PIN_CONTAINER_REF_LEN,
-            PIN2_REFERENCE_ESTONIAN,
+            SPEC_ESTONIAN_PIN2_REF,
             GET_DATA_LE,
         ];
 
@@ -1429,7 +1439,7 @@ mod tests {
         let mut unchanged_tx = SteppedTx {
             script: vec![
                 (
-                    case1_probe(PIN2_REFERENCE_ESTONIAN),
+                    case1_probe(SPEC_ESTONIAN_PIN2_REF),
                     sw(SW1_RETRY_COUNTER, SW2_THREE_RETRIES),
                 ),
                 (
@@ -1463,18 +1473,18 @@ mod tests {
             PLAIN_CLASS,
             VERIFY_INS,
             VERIFY_MODE,
-            PIN2_REFERENCE_ESTONIAN,
-            lc(PIN2_STORED_LENGTH),
+            SPEC_ESTONIAN_PIN2_REF,
+            SPEC_ESTONIAN_SINGLE_LC,
         ];
         verify_wire.extend_from_slice(&padded_block(
             b"12345",
-            PIN2_STORED_LENGTH,
-            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
+            SPEC_ESTONIAN_BLOCK_LEN,
+            SPEC_ESTONIAN_PAD,
         ));
         let mut changed_tx = SteppedTx {
             script: vec![
                 (
-                    case1_probe(PIN2_REFERENCE_ESTONIAN),
+                    case1_probe(SPEC_ESTONIAN_PIN2_REF),
                     sw(SW1_RETRY_COUNTER, SW2_THREE_RETRIES),
                 ),
                 (
@@ -1507,23 +1517,23 @@ mod tests {
             PLAIN_CLASS,
             CHANGE_REFERENCE_DATA_INS,
             CHANGE_REPLACE_MODE,
-            PIN2_REFERENCE_ESTONIAN,
-            lc(PIN2_STORED_LENGTH * TWO_BLOCKS),
+            SPEC_ESTONIAN_PIN2_REF,
+            SPEC_ESTONIAN_PAIR_LC,
         ];
         change_wire.extend_from_slice(&padded_block(
             b"12345",
-            PIN2_STORED_LENGTH,
-            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
+            SPEC_ESTONIAN_BLOCK_LEN,
+            SPEC_ESTONIAN_PAD,
         ));
         change_wire.extend_from_slice(&padded_block(
             b"54321",
-            PIN2_STORED_LENGTH,
-            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
+            SPEC_ESTONIAN_BLOCK_LEN,
+            SPEC_ESTONIAN_PAD,
         ));
         let mut change_tx = SteppedTx {
             script: vec![
                 (
-                    case1_probe(PIN2_REFERENCE_ESTONIAN),
+                    case1_probe(SPEC_ESTONIAN_PIN2_REF),
                     sw(SW1_RETRY_COUNTER, SW2_THREE_RETRIES),
                 ),
                 (change_wire, ok()),
@@ -1538,23 +1548,23 @@ mod tests {
         );
         assert_eq!(change_tx.cursor, change_tx.script.len());
 
-        // Unblock PIN 2 works on Estonian cards with PUK and zero-padded blocks.
+        // Unblock PIN 2 works on Estonian cards with PUK + new PIN 2 zero-padded blocks.
         let mut unblock_wire = vec![
             PLAIN_CLASS,
             RESET_RETRY_COUNTER_INS,
             RESET_CODE_AND_NEW_MODE,
-            PIN2_REFERENCE_ESTONIAN,
-            lc(PIN2_STORED_LENGTH * TWO_BLOCKS),
+            SPEC_ESTONIAN_PIN2_REF,
+            lc(PUK_STORED_LENGTH + PIN2_STORED_LENGTH),
         ];
         unblock_wire.extend_from_slice(&padded_block(
             b"12345678",
-            PUK_STORED_LENGTH,
-            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
+            SPEC_ESTONIAN_BLOCK_LEN,
+            SPEC_ESTONIAN_PAD,
         ));
         unblock_wire.extend_from_slice(&padded_block(
             b"54321",
-            PIN2_STORED_LENGTH,
-            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
+            SPEC_ESTONIAN_BLOCK_LEN,
+            SPEC_ESTONIAN_PAD,
         ));
         let mut unblock_tx = SteppedTx {
             script: vec![

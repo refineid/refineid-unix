@@ -20,7 +20,6 @@
   "crates/refineid-client/src/reader_keyboard.rs": 13,
   "crates/refineid-client/src/scs_backend.rs": 11,
   "crates/refineid-client/src/scs_server.rs": 1,
-  "crates/refineid-client/src/test_card.rs": 5,
   "crates/refineid-client/src/text.rs": 22,
   "crates/refineid-client/src/user_agent.rs": 5,
   "crates/refineid-client/src/verify.rs": 5,

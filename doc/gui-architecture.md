@@ -169,18 +169,18 @@ pub trait UiDriver: Send + 'static {
 - `reader: ReaderPresence` (no reader, empty readers, a card in a reader) and `has_local_card`
 - `can_request: Option<CanRequest>`: a contactless card waits for its card access number, or refused the one typed
 - `pin1_status`, `pin2_status`, `puk_status`, `pin2_requires_change_before_signing` and what they allow (`pin1_change_available`, `pin2_change_available`, `activation_available`, ...)
-- `pdf_documents: Vec<PathBuf>`, `sign_format`, `sign_result`: the pile, the signing method, the outcome
+- `pdf_documents: Vec<PathBuf>`, `sign_format`, `batch_revision`, `sign_result`: the pile, the signing method, the monotonic batch/format revision, the outcome
 - `remote_use`, `phone: Option<PairedPhone>`, `pairing: Option<RappPairingState>`, `phone_reader_empty`, `phone_that_forgot`
 - `busy`, `signing`, `status_message`: an operation runs; signing is in flight; the last failure
 
 `refineid_gui_core::window` derives what the window shows from a state, so both drivers show the same states with the same words: `IdentityLine`, `WindowContent`, `PinCodesButtonTone`, `Recovery`, `PinTask` and `attempts_below_full`. Its texts are the Apple app's English source strings for the same states.
 
 #### Intent Emitted by Driver (`UserIntent`)
-- `ActivateCard { activation_code, new_pin1, new_pin2 }`
-- `ChangePin { slot, current_pin, new_pin }` and `ReactivatePin { slot, puk, new_pin }`
+- `ActivateCard { activation_code, new_pin1, new_pin2, expected_serial }`
+- `ChangePin { slot, current_pin, new_pin, expected_serial }` and `ReactivatePin { slot, puk, new_pin, expected_serial }`
 - `EnterCan(Can)`
 - `AddDocuments(Vec<PathBuf>)`, `RemoveDocument(PathBuf)`, `ClearDocuments`, `SetSignFormat(SignFormat)`
-- `SignDocuments { pin2, expected_serial }`, `AcknowledgeStatus`
+- `SignDocuments { pin2, expected_serial, expected_batch_revision }`, `AcknowledgeStatus`
 - `StartPairing { code }` and `SetRemoteUse(bool)`
 
 ### 4.3 Workstation UX Hygiene Contract
@@ -217,7 +217,7 @@ The window follows the Mac app's (`refineid-apple`, `Documentation/design/macos.
 3. **The document drop area**, while signing is available or documents wait: files are dragged in or picked with "Choose…" inside a rounded bordered box; the pile lists every document with a file icon, middle truncation, an always-visible removal button ("Remove *name*"), a divider, and link-style "Add…" and "Clear" actions.
 4. **The signing controls**, while documents wait: the "PDF" / "ASiC-E" toggle (hidden unless every queued document is a PDF) and a centered prominent "Sign…" button. For a local card, clicking "Sign…" opens a modal "Enter Signature PIN 2" prompt ("Cancel" / "Sign") instead of showing an inline PIN 2 field. For a paired phone that grants document signing, "Sign…" dispatches directly and Signature PIN 2 is typed on the phone.
 
-Three states replace the document content: a contactless card asking for its access number shows the six-box entry ("CAN"); a card waiting to be taken into use shows the activation form ("Identity card activation", or "Organisation card activation" for an organization card: "Activation PIN", "New Basic PIN 1", "New Basic PIN 1 again", "New Signature PIN 2", "New Signature PIN 2 again", "Activate Card"); remote use on with no phone paired and nothing waiting shows "Open RefineID remote access on your phone and enter the pairing code:" above the six-box pairing code entry. A pairing code and an access number are always typed into six boxes, never a plain field.
+Three states replace the document content: a contactless card asking for its access number shows the six-box entry ("CAN"); a card waiting to be taken into use shows the activation form ("Identity card activation", or "Organisation card activation" for an organization card: "Activation PIN", "New Basic PIN 1", "New Basic PIN 1 again", "New Signature PIN 2", "New Signature PIN 2 again", "Activate Card"); remote use on with no phone paired and nothing waiting shows "Open RefineID remote access on your phone and enter the pairing code:" above the six-box pairing code entry. While the CAN or activation form is active, the top status row also hides unless an error message is present. A pairing code and an access number are always typed into six boxes, never a plain field.
 
 The "PIN Codes" window holds the segmented tasks "Change PIN 1", "Change PIN 2", "Reset PIN 1" and "Reset PIN 2", and along its foot "Attempts left:" with only the counters below full; the row is hidden while all are full. It opens by itself once per insertion when a counter is on its last try or a PIN is at no tries left or blocked (tinting the PIN Codes button red, with the Mac's two sentences for that case, offering only the resets, or no task while only other software can help, which is the PUK's last try; a PUK at no tries left or blocked still offers the reset, which goes to the card), or when an EstEID 2025 card requires changing its initial Signature PIN 2 (tinting the button orange and selecting "Change PIN 2"). It closes when the card leaves.
 

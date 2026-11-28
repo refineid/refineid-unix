@@ -126,16 +126,19 @@ pub fn digits_only(typed: &str, max: usize) -> String {
 }
 
 /// Whether the signing controls can start signing: documents wait, nothing
-/// runs, the card in use can sign, initial PIN 2 does not block signing, and
-/// (for a local card) Signature PIN 2 is not below the retry floor.
+/// runs, the card in use can sign, a local card has a bound token serial,
+/// initial PIN 2 does not block signing, and (for a local card) Signature
+/// PIN 2 is not below the retry floor.
 /// Local cards prompt modally for Signature PIN 2 once the user clicks Sign.
 #[must_use]
 pub fn can_sign(state: &UiState) -> bool {
     let pin2_unavailable = state.selected_card_is_local
         && pin_below_floor(PinSlot::Pin2, state.pin2_status, active_scheme(state));
+    let local_serial_ready = !state.selected_card_is_local || state.card_serial.is_some();
     !state.pdf_documents.is_empty()
         && !state.busy
         && state.selected_card.is_some()
+        && local_serial_ready
         && state.signature_supported
         && !state.pin2_requires_change_before_signing
         && !pin2_unavailable
@@ -445,7 +448,10 @@ impl WindowContent {
         if state.activation_available {
             return Self::Activation;
         }
-        if state.selected_card_is_local && state.pin2_requires_change_before_signing {
+        if state.selected_card_is_local
+            && state.pin2_requires_change_before_signing
+            && Recovery::derive(state).is_none()
+        {
             return Self::Pin2ChangeRequired;
         }
         let line = IdentityLine::derive(state);
@@ -1309,14 +1315,19 @@ mod tests {
             }]
         );
 
-        // One try left triggers critical recovery (and takes precedence over warning),
-        // and disables local signing before prompting for PIN 2.
+        // One try left with unchanged DF 2F == 00 still prioritizes critical
+        // recovery over the "Change PIN 2" notice, because Change PIN 2 is
+        // floor-refused and only Reset PIN 2 (or other software when PUK is
+        // also on its last try) applies.
         state.pin2_status = Some(PinStatus::Remaining(retries(1)));
-        state.pin2_requires_change_before_signing = false;
         state.signature_supported = true;
+        state.card_serial = Some(refineid_lib_core::identity::TokenSerial::new(
+            "454532303235".to_owned(),
+        ));
         state.pdf_documents = vec!["/documents/report.pdf".into()];
         assert!(!can_sign(&state));
         assert_eq!(Recovery::derive(&state), Some(Recovery::ResetPin2));
+        assert_eq!(WindowContent::derive(&state), WindowContent::Documents);
         assert_eq!(pin_codes_button_tone(&state), PinCodesButtonTone::Critical);
         assert_eq!(
             Recovery::initial_task(
@@ -1325,6 +1336,28 @@ mod tests {
             ),
             Some(PinTask::ResetPin2)
         );
+
+        // With PUK also on its last try and DF 2F == 00, only other software
+        // applies; neither "Change PIN 2" nor any PIN task is offered.
+        state.puk_status = Some(PukStatus::Remaining(retries(1)));
+        assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
+        assert_eq!(WindowContent::derive(&state), WindowContent::Documents);
+        assert_eq!(
+            Recovery::initial_task(
+                Recovery::derive(&state),
+                state.pin2_requires_change_before_signing
+            ),
+            None
+        );
+
+        // Local signing stays disabled if EF.TokenInfo gave no card serial
+        // (avoids enabling Sign when the modal cannot bind a card).
+        state.pin2_status = Some(PinStatus::Remaining(retries(limit)));
+        state.puk_status = Some(PukStatus::Remaining(retries(limit)));
+        state.pin2_requires_change_before_signing = false;
+        assert!(can_sign(&state));
+        state.card_serial = None;
+        assert!(!can_sign(&state));
     }
 
     #[test]

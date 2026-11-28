@@ -329,17 +329,89 @@ pub trait Pkcs15Ops: CardTransport {
         .map_err(map_core_pkcs15_error)
     }
 
+    /// Discover the authentication certificate and profile for an ISO/IEC
+    /// 7816-15 card (Estonian eID).
+    ///
+    /// Probes the standard [`PKCS15_AID`] (`EF.ODF`) first without `SELECT MF`
+    /// so PACE contactless channels remain intact. Only falls back to `EF.DIR`
+    /// traversal when `!secure_channel` and the standard application returned
+    /// a slot-absent status (`6A82` / `6A88`). Once a profile is discovered,
+    /// any certificate read or parse error propagates immediately.
+    ///
+    /// # Errors
+    /// Propagates transport, security, parse, and ambiguous-directory errors.
+    #[inline]
+    fn discover_authentication_certificate(
+        &mut self,
+        secure_channel: bool,
+    ) -> Result<
+        (crate::cert_state::CertDer, DiscoveredAuthenticationProfile),
+        Pkcs15Error<TxError<Self>>,
+    >
+    where
+        Self: Sized,
+    {
+        let standard_aid = Aid::from_slice(PKCS15_AID).map_err(Pkcs15Error::Aid)?;
+        let profile = match self.discover_authentication_profile(&standard_aid) {
+            Ok(profile) => profile,
+            Err(err) if !secure_channel && is_slot_absent_error(&err) => {
+                self.discover_estonian_authentication_profile()?
+            }
+            Err(err) => return Err(err),
+        };
+        let cert = self.read_certificate_at(profile.auth_cert_path())?;
+        self.select_core_application(profile.application_aid())?;
+        Ok((cert, profile))
+    }
+
+    /// Discover the qualified-signature certificate and profile for an ISO/IEC
+    /// 7816-15 card (Estonian eID).
+    ///
+    /// Probes the standard [`PKCS15_AID`] (`EF.ODF`) first without `SELECT MF`
+    /// so PACE contactless channels remain intact. Only falls back to `EF.DIR`
+    /// traversal when `!secure_channel` and the standard application returned
+    /// a slot-absent status (`6A82` / `6A88`). Once a profile is discovered,
+    /// any certificate read or parse error propagates immediately.
+    ///
+    /// # Errors
+    /// Propagates transport, security, parse, and ambiguous-directory errors.
+    #[inline]
+    fn discover_qualified_signature_certificate(
+        &mut self,
+        secure_channel: bool,
+    ) -> Result<
+        (
+            crate::cert_state::CertDer,
+            DiscoveredQualifiedSignatureProfile,
+        ),
+        Pkcs15Error<TxError<Self>>,
+    >
+    where
+        Self: Sized,
+    {
+        let standard_aid = Aid::from_slice(PKCS15_AID).map_err(Pkcs15Error::Aid)?;
+        let profile = match self.discover_qualified_signature_profile(&standard_aid) {
+            Ok(profile) => profile,
+            Err(err) if !secure_channel && is_slot_absent_error(&err) => {
+                self.discover_estonian_qualified_signature_profile()?
+            }
+            Err(err) => return Err(err),
+        };
+        let cert = self.read_certificate_at(profile.sign_cert_path())?;
+        self.select_core_application(profile.application_aid())?;
+        Ok((cert, profile))
+    }
+
     /// Read the card's qualified-signature certificate and, when resolved
     /// through ISO/IEC 7816-15 directory discovery (Estonian eID), return the
     /// discovered qualified-signature profile as well.
     ///
-    /// Propagates transport, security, and DER parse errors from an existing
-    /// primary slot immediately; falls back to ISO/IEC 7816-15 discovery and
-    /// then `CertSlot::SignatureAlt` only when a slot is absent or a
-    /// non-transport discovery read fails.
+    /// Propagates transport, security, and DER parse errors immediately;
+    /// falls back to ISO/IEC 7816-15 discovery and then `CertSlot::SignatureAlt`
+    /// only when a slot or directory file is confirmed absent (`6A82` / `6A88`).
     ///
     /// # Errors
-    /// Propagates transport, security, or parse errors on the primary slot
+    /// Propagates transport, security, parse, or ambiguous-profile errors
     /// immediately; returns the last card/format error if no qualified-signature
     /// certificate slot or discovered profile exists.
     #[inline]
@@ -361,15 +433,12 @@ pub trait Pkcs15Ops: CardTransport {
             Err(_) => {}
         }
         match self.discover_estonian_qualified_signature_profile() {
-            Ok(profile) => match self.read_certificate_at(profile.sign_cert_path()) {
-                Ok(cert) => {
-                    self.select_core_application(profile.application_aid())?;
-                    return Ok((cert, Some(profile)));
-                }
-                Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
-                Err(_) => {}
-            },
-            Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
+            Ok(profile) => {
+                let cert = self.read_certificate_at(profile.sign_cert_path())?;
+                self.select_core_application(profile.application_aid())?;
+                return Ok((cert, Some(profile)));
+            }
+            Err(err) if !is_slot_absent_error(&err) => return Err(err),
             Err(_) => {}
         }
         self.read_certificate(CertSlot::SignatureAlt)
@@ -413,13 +482,13 @@ pub trait Pkcs15Ops: CardTransport {
     /// ISO/IEC 7816-15 directory discovery (Estonian eID), return the
     /// discovered authentication profile as well.
     ///
-    /// Propagates transport, security, and DER parse errors from an existing
-    /// primary slot immediately; falls back to ISO/IEC 7816-15 discovery and
-    /// then `CertSlot::AuthenticationAlt` only when a slot is absent or a
-    /// non-transport discovery read fails.
+    /// Propagates transport, security, and DER parse errors immediately;
+    /// falls back to ISO/IEC 7816-15 discovery and then
+    /// `CertSlot::AuthenticationAlt` only when a slot or directory file is
+    /// confirmed absent (`6A82` / `6A88`).
     ///
     /// # Errors
-    /// Propagates transport, security, or parse errors on the primary slot
+    /// Propagates transport, security, parse, or ambiguous-profile errors
     /// immediately; returns the last card/format error if no authentication
     /// certificate slot or discovered profile exists.
     #[inline]
@@ -441,15 +510,12 @@ pub trait Pkcs15Ops: CardTransport {
             Err(_) => {}
         }
         match self.discover_estonian_authentication_profile() {
-            Ok(profile) => match self.read_certificate_at(profile.auth_cert_path()) {
-                Ok(cert) => {
-                    self.select_core_application(profile.application_aid())?;
-                    return Ok((cert, Some(profile)));
-                }
-                Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
-                Err(_) => {}
-            },
-            Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
+            Ok(profile) => {
+                let cert = self.read_certificate_at(profile.auth_cert_path())?;
+                self.select_core_application(profile.application_aid())?;
+                return Ok((cert, Some(profile)));
+            }
+            Err(err) if !is_slot_absent_error(&err) => return Err(err),
             Err(_) => {}
         }
         self.read_certificate(CertSlot::AuthenticationAlt)
@@ -489,18 +555,18 @@ pub trait Pkcs15Ops: CardTransport {
 
 impl<T: CardTransport + ?Sized> Pkcs15Ops for T {}
 
-/// Whether a PKCS#15 certificate read failure means the fixed slot is absent
-/// on the card (so fallback to directory discovery or an alternate slot is
-/// appropriate) rather than a transport, security-channel, or DER parse error.
-fn is_slot_absent_error<E>(error: &Pkcs15Error<E>) -> bool {
+/// Whether a PKCS#15 certificate read failure means the fixed slot or
+/// directory file is absent on the card (`6A82` FileNotFound or `6A88`
+/// ReferenceDataNotFound) rather than a transport, security-channel,
+/// command-parameter, or DER parse error.
+#[must_use]
+pub fn is_slot_absent_error<E>(error: &Pkcs15Error<E>) -> bool {
     matches!(
         error,
         Pkcs15Error::Sw(sw)
             if matches!(
                 StatusWord::from_u16(*sw),
-                StatusWord::FileNotFound
-                    | StatusWord::ReferenceDataNotFound
-                    | StatusWord::WrongParametersP1P2
+                StatusWord::FileNotFound | StatusWord::ReferenceDataNotFound
             )
     )
 }

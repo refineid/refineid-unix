@@ -197,9 +197,16 @@ fn auth_to_decrypt<E: fmt::Display>(e: AuthError<E>) -> DecryptAuthError {
         AuthError::Transport(t) => DecryptAuthError::Transport(format!("{t}")),
         AuthError::PinPolicy(r) => DecryptAuthError::PinPolicy(r),
         AuthError::RetryFloor(refusal) => DecryptAuthError::RetryFloor(refusal),
-        AuthError::Pin2ChangeRequired => DecryptAuthError::Transport(
-            "unexpected PIN 2 verification precondition during authentication decrypt".to_owned(),
-        ),
+        AuthError::Pin2ChangeRequired => {
+            debug_assert!(
+                false,
+                "Pin2ChangeRequired is only produced by PIN 2 VERIFY, never auth decrypt"
+            );
+            DecryptAuthError::Transport(
+                "internal: unexpected PIN 2 verification precondition during authentication decrypt"
+                    .to_owned(),
+            )
+        }
         AuthError::UnsupportedSlot { scheme, slot } => {
             DecryptAuthError::Transport(format!("{slot:?} is not supported under {scheme:?}"))
         }

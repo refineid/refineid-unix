@@ -347,8 +347,11 @@ struct ActivationWidgets {
     container: gtk4::Box,
     heading: gtk4::Label,
     code: gtk4::PasswordEntry,
+    entries: Vec<gtk4::PasswordEntry>,
     /// The digit limits of the activation PIN and the new PINs.
     limits: [DigitLimit; 5],
+    card_key: RefCell<Option<String>>,
+    target_serial: Rc<RefCell<Option<TokenSerial>>>,
 }
 
 /// Modal PIN 2 prompt shown when signing with a local card (matching macOS
@@ -361,6 +364,7 @@ struct Pin2PromptWidgets {
     cancel_button: gtk4::Button,
     target_key: RefCell<Option<String>>,
     target_serial: RefCell<Option<TokenSerial>>,
+    target_batch_revision: Cell<Option<u64>>,
 }
 
 /// The PIN codes window.
@@ -488,10 +492,13 @@ impl UiDriver for Gtk4Driver {
         ui.apply(&controller.state());
 
         if let Some(receiver) = self.receiver.take() {
-            let polled = Rc::clone(&ui);
+            let polled = Rc::downgrade(&ui);
             glib::timeout_add_local(STATE_POLL, move || {
+                let Some(ui) = polled.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
                 while let Ok(state) = receiver.try_recv() {
-                    polled.apply(&state);
+                    ui.apply(&state);
                 }
                 glib::ControlFlow::Continue
             });
@@ -787,25 +794,35 @@ impl Ui {
         ui
     }
 
-    /// Connects the controls that need the whole window.
+    /// Connects the controls that need the whole window using `Weak<Ui>`
+    /// so widget signal closures never form strong `Rc<Ui>` reference cycles.
     fn wire(self: &Rc<Self>, choose: &gtk4::Button, add: &gtk4::Button, clear: &gtk4::Button) {
-        let ui = Rc::clone(self);
+        let weak = Rc::downgrade(self);
         self.remote_switch.connect_toggled(move |switch| {
-            if !ui.applying.get() {
+            if let Some(ui) = weak.upgrade()
+                && !ui.applying.get()
+            {
                 ui.controller
                     .handle_intent(UserIntent::SetRemoteUse(switch.is_active()));
             }
         });
-        let ui = Rc::clone(self);
-        self.pin_codes_button
-            .connect_clicked(move |_| ui.pin_codes.window.present());
+        let weak = Rc::downgrade(self);
+        self.pin_codes_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.pin_codes.window.present();
+            }
+        });
         let controller = Arc::clone(&self.controller);
         self.status_ok
             .connect_clicked(move |_| controller.handle_intent(UserIntent::AcknowledgeStatus));
 
         for button in [choose, add] {
-            let ui = Rc::clone(self);
-            button.connect_clicked(move |_| ui.choose_documents());
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.choose_documents();
+                }
+            });
         }
         let controller = Arc::clone(&self.controller);
         clear.connect_clicked(move |_| controller.handle_intent(UserIntent::ClearDocuments));
@@ -842,17 +859,24 @@ impl Ui {
             (&self.format_pdf, SignFormat::Pades),
             (&self.format_asice, SignFormat::AsicE),
         ] {
-            let ui = Rc::clone(self);
+            let weak = Rc::downgrade(self);
             button.connect_toggled(move |button| {
-                if button.is_active() && !ui.applying.get() {
+                if button.is_active()
+                    && let Some(ui) = weak.upgrade()
+                    && !ui.applying.get()
+                {
                     ui.controller
                         .handle_intent(UserIntent::SetSignFormat(format));
                 }
             });
         }
 
-        let ui = Rc::clone(self);
-        self.sign.connect_clicked(move |_| ui.on_sign_clicked());
+        let weak = Rc::downgrade(self);
+        self.sign.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.on_sign_clicked();
+            }
+        });
 
         // Modal PIN 2 prompt wiring (uses Weak<Ui> to avoid Rc<Ui> retention cycles).
         let weak: Weak<Self> = Rc::downgrade(self);
@@ -889,27 +913,38 @@ impl Ui {
             glib::Propagation::Stop
         });
 
-        let ui = Rc::clone(self);
+        let weak = Rc::downgrade(self);
         self.pin_codes.window.connect_close_request(move |window| {
             window.set_visible(false);
-            for entry in &ui.pin_codes.entries {
-                entry.set_text("");
+            if let Some(ui) = weak.upgrade() {
+                for entry in &ui.pin_codes.entries {
+                    entry.set_text("");
+                }
             }
             glib::Propagation::Stop
         });
         for entry in &self.pin_codes.entries {
-            let ui = Rc::clone(self);
-            entry.connect_changed(move |_| ui.update_pin_action());
+            let weak = Rc::downgrade(self);
+            entry.connect_changed(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.update_pin_action();
+                }
+            });
         }
-        let ui = Rc::clone(self);
-        self.pin_codes
-            .action
-            .connect_clicked(move |_| ui.run_pin_task());
+        let weak = Rc::downgrade(self);
+        self.pin_codes.action.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.run_pin_task();
+            }
+        });
         for (task, button) in &self.pin_codes.task_buttons {
-            let ui = Rc::clone(self);
+            let weak = Rc::downgrade(self);
             let task = *task;
             button.connect_toggled(move |button| {
-                if button.is_active() && !ui.applying.get() {
+                if button.is_active()
+                    && let Some(ui) = weak.upgrade()
+                    && !ui.applying.get()
+                {
                     ui.show_pin_task(task);
                 }
             });
@@ -946,6 +981,7 @@ impl Ui {
             self.controller.handle_intent(UserIntent::SignDocuments {
                 pin2: None,
                 expected_serial: None,
+                expected_batch_revision: Some(state.batch_revision),
             });
             return;
         }
@@ -960,6 +996,9 @@ impl Ui {
             .set(window::signing_pin_max_length(&state));
         *self.pin2_prompt.target_key.borrow_mut() = Some(target_key);
         *self.pin2_prompt.target_serial.borrow_mut() = Some(target_serial);
+        self.pin2_prompt
+            .target_batch_revision
+            .set(Some(state.batch_revision));
         self.pin2_prompt.entry.set_text("");
         self.pin2_prompt.sign_button.set_sensitive(false);
         self.pin2_prompt.window.present();
@@ -969,7 +1008,29 @@ impl Ui {
     fn submit_pin2_prompt(&self) {
         let state = self.last.borrow().clone();
         let current_key = window::local_card_identity_key(&state);
-        if !window::can_sign(&state) || current_key != *self.pin2_prompt.target_key.borrow() {
+        let expected_serial = self.pin2_prompt.target_serial.borrow().clone();
+        let expected_batch_revision = self.pin2_prompt.target_batch_revision.get();
+        if current_key != *self.pin2_prompt.target_key.borrow() {
+            self.close_pin2_prompt();
+            if expected_serial.is_some() {
+                self.controller.handle_intent(UserIntent::SignDocuments {
+                    pin2: None,
+                    expected_serial,
+                    expected_batch_revision: None,
+                });
+            }
+            return;
+        }
+        if expected_batch_revision.is_some_and(|rev| rev != state.batch_revision) {
+            self.close_pin2_prompt();
+            self.controller.handle_intent(UserIntent::SignDocuments {
+                pin2: None,
+                expected_serial,
+                expected_batch_revision,
+            });
+            return;
+        }
+        if !window::can_sign(&state) {
             self.close_pin2_prompt();
             return;
         }
@@ -979,7 +1040,6 @@ impl Ui {
         }
         let pin2 = to_pin_bytes(&text);
         drop(text);
-        let expected_serial = self.pin2_prompt.target_serial.borrow_mut().take();
         self.close_pin2_prompt();
         let Some(pin2) = pin2 else {
             refineid_dev_errors::report!(Gui, "modal PIN 2 conversion failed", "invalid PIN bytes");
@@ -988,6 +1048,7 @@ impl Ui {
         self.controller.handle_intent(UserIntent::SignDocuments {
             pin2: Some(pin2),
             expected_serial,
+            expected_batch_revision,
         });
     }
 
@@ -995,6 +1056,7 @@ impl Ui {
         self.pin2_prompt.entry.set_text("");
         *self.pin2_prompt.target_key.borrow_mut() = None;
         *self.pin2_prompt.target_serial.borrow_mut() = None;
+        self.pin2_prompt.target_batch_revision.set(None);
         self.pin2_prompt.sign_button.set_sensitive(false);
         self.pin2_prompt.window.set_visible(false);
     }
@@ -1044,10 +1106,8 @@ impl Ui {
         for entry in &self.pin_codes.entries {
             entry.set_text("");
         }
-        if !task.complete(
-            &self.last.borrow(),
-            entries.each_ref().map(|entry| entry.as_str()),
-        ) {
+        let state = self.last.borrow().clone();
+        if !task.complete(&state, entries.each_ref().map(|entry| entry.as_str())) {
             return;
         }
         let (Some(presented), Some(new_pin)) =
@@ -1056,17 +1116,20 @@ impl Ui {
             return;
         };
         let slot = task.manage_slot();
+        let expected_serial = state.card_serial;
         self.controller.handle_intent(if task.uses_puk() {
             UserIntent::ReactivatePin {
                 slot,
                 puk: presented,
                 new_pin,
+                expected_serial,
             }
         } else {
             UserIntent::ChangePin {
                 slot,
                 current_pin: presented,
                 new_pin,
+                expected_serial,
             }
         });
     }
@@ -1083,13 +1146,26 @@ impl Ui {
         let pile = !state.pdf_documents.is_empty();
         let signing_in_flight = state.signing;
 
-        self.pin2_prompt
-            .limit
-            .set(window::signing_pin_max_length(state));
+        let max_len = window::signing_pin_max_length(state);
+        self.pin2_prompt.limit.set(max_len);
         let prompt_target_changed = self.pin2_prompt.window.get_visible()
-            && window::local_card_identity_key(state) != *self.pin2_prompt.target_key.borrow();
+            && (window::local_card_identity_key(state) != *self.pin2_prompt.target_key.borrow()
+                || self
+                    .pin2_prompt
+                    .target_batch_revision
+                    .get()
+                    .is_some_and(|rev| rev != state.batch_revision));
         if !window::can_sign(state) || prompt_target_changed {
             self.close_pin2_prompt();
+        } else if self.pin2_prompt.window.get_visible() {
+            let current = self.pin2_prompt.entry.text();
+            let kept = Zeroizing::new(digits_only(&current, max_len));
+            if kept.as_str() != current.as_str() {
+                self.pin2_prompt.entry.set_text(&kept);
+            }
+            self.pin2_prompt
+                .sign_button
+                .set_sensitive(window::pin2_entry_complete(state, &kept));
         }
 
         // Top status row: shows active signing progress, error + OK,
@@ -1196,6 +1272,14 @@ impl Ui {
             .container
             .set_visible(content == WindowContent::Activation);
         if content == WindowContent::Activation {
+            let current_key = window::local_card_identity_key(state);
+            if *self.activation.card_key.borrow() != current_key {
+                *self.activation.card_key.borrow_mut() = current_key;
+                for entry in &self.activation.entries {
+                    entry.set_text("");
+                }
+            }
+            *self.activation.target_serial.borrow_mut() = state.card_serial.clone();
             self.activation
                 .heading
                 .set_label(window::activation_heading(state));
@@ -1207,6 +1291,9 @@ impl Ui {
             {
                 limit.set(digits);
             }
+        } else {
+            *self.activation.card_key.borrow_mut() = None;
+            *self.activation.target_serial.borrow_mut() = None;
         }
         if entered && content == WindowContent::Activation {
             self.activation.code.grab_focus();
@@ -1433,6 +1520,7 @@ fn build_pin2_prompt(parent: &gtk4::Window) -> Pin2PromptWidgets {
         cancel_button,
         target_key: RefCell::new(None),
         target_serial: RefCell::new(None),
+        target_batch_revision: Cell::new(None),
     }
 }
 
@@ -1469,6 +1557,7 @@ fn build_activation(controller: &Arc<RefineIdController>) -> ActivationWidgets {
         .chain(pin1.clone())
         .chain(pin2.clone())
         .collect();
+    let target_serial: Rc<RefCell<Option<TokenSerial>>> = Rc::new(RefCell::new(None));
     let filled = {
         let entries = entries.clone();
         let controller = Arc::clone(controller);
@@ -1493,15 +1582,17 @@ fn build_activation(controller: &Arc<RefineIdController>) -> ActivationWidgets {
     }
     button.set_sensitive(false);
     let controller = Arc::clone(controller);
+    let submit_entries = entries.clone();
+    let submit_serial = Rc::clone(&target_serial);
     button.connect_clicked(move |_| {
         if controller.state().busy {
             return;
         }
-        let text: Vec<Zeroizing<String>> = entries
+        let text: Vec<Zeroizing<String>> = submit_entries
             .iter()
             .map(|e| Zeroizing::new(e.text().to_string()))
             .collect();
-        for entry in &entries {
+        for entry in &submit_entries {
             entry.set_text("");
         }
         if !activation_complete(
@@ -1521,6 +1612,7 @@ fn build_activation(controller: &Arc<RefineIdController>) -> ActivationWidgets {
                 activation_code,
                 new_pin1,
                 new_pin2,
+                expected_serial: submit_serial.borrow().clone(),
             });
         }
     });
@@ -1528,7 +1620,10 @@ fn build_activation(controller: &Arc<RefineIdController>) -> ActivationWidgets {
         container,
         heading,
         code,
+        entries,
         limits,
+        card_key: RefCell::new(None),
+        target_serial,
     }
 }
 
@@ -1693,5 +1788,12 @@ mod tests {
 
         ui.pairing_boxes.entry.set_text("7kx4");
         assert_eq!(ui.pairing_boxes.labels[1].label(), "K");
+
+        let weak = Rc::downgrade(&ui);
+        drop(ui);
+        assert!(
+            weak.upgrade().is_none(),
+            "widget callbacks must hold Weak<Ui> with no strong reference cycle"
+        );
     }
 }

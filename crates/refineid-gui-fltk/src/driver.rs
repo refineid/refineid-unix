@@ -67,6 +67,12 @@ const IDENTITY_KEY_GAP: i32 = 4;
 const CONTENT_WIDTH: i32 = WINDOW_WIDTH - 2 * MARGIN;
 /// Height of the top status row and PIN Codes button box (`45` on macOS).
 const STATUS_ROW_HEIGHT: i32 = 45;
+/// Maximum expanded height of the top status row for multi-line outcomes/errors.
+const STATUS_ROW_MAX_HEIGHT: i32 = 140;
+/// Line height step when expanding the status box for multi-line messages.
+const STATUS_LINE_HEIGHT: i32 = 20;
+/// Approximate character capacity per wrapped line in the status box with `OK`.
+const STATUS_LINE_CHARS: usize = 52;
 /// Width of the PIN Codes / remote button box beside the status box.
 const TOOL_BOX_WIDTH: i32 = 48;
 /// Width of the `OK` acknowledgement button inside the status box.
@@ -278,9 +284,30 @@ fn section(height: i32) -> Group {
     group
 }
 
-/// Lets `input` hold at most `limit` digits.
+/// Lets `input` hold at most `limit` digits, truncating any overlong value
+/// already in the field when the card's limit shrinks.
 fn limit_digits(input: &mut SecretInput, limit: usize) {
     input.set_maximum_size(i32::try_from(limit).unwrap_or(i32::MAX));
+    let current = Zeroizing::new(input.value());
+    if current.len() > limit {
+        keep_pin_digits(input);
+    }
+}
+
+/// Computes the height of the top status row so single-line identity status
+/// stays at `STATUS_ROW_HEIGHT` while multi-line batch results or errors grow
+/// up to `STATUS_ROW_MAX_HEIGHT` without clipping.
+fn status_row_height_for(message: &str, multi_line_enabled: bool) -> i32 {
+    if !multi_line_enabled || message.is_empty() {
+        return STATUS_ROW_HEIGHT;
+    }
+    let wrapped_lines: usize = message
+        .lines()
+        .map(|line| line.chars().count().div_ceil(STATUS_LINE_CHARS).max(1))
+        .sum();
+    let lines = i32::try_from(wrapped_lines.max(1)).unwrap_or(1);
+    let needed = STATUS_BOX_PAD_V * HALF + lines.saturating_mul(STATUS_LINE_HEIGHT);
+    needed.clamp(STATUS_ROW_HEIGHT, STATUS_ROW_MAX_HEIGHT)
 }
 
 /// A form row: the name, then a masked PIN entry that keeps digits only.
@@ -475,6 +502,7 @@ struct Pin2Prompt {
     sign_button: Button,
     target_key: Rc<RefCell<Option<String>>>,
     target_serial: Rc<RefCell<Option<TokenSerial>>>,
+    target_batch_revision: Rc<Cell<Option<u64>>>,
 }
 
 /// The PIN codes window.
@@ -536,6 +564,7 @@ struct Memory {
     shown_pile: Vec<PathBuf>,
     content: Option<WindowContent>,
     pairing_running: bool,
+    activation_card_key: Option<String>,
     pin_codes_card_key: Option<String>,
     opened_for_card_key: Option<String>,
 }
@@ -896,8 +925,10 @@ impl FltkDriver {
                 });
             }
             let c = Arc::clone(controller);
+            let memory = Rc::clone(&self.memory);
             button.set_callback(move |_| {
-                if c.state().busy {
+                let state = memory.borrow().last.clone();
+                if state.busy {
                     return;
                 }
                 let mut fields = fields.clone();
@@ -906,7 +937,7 @@ impl FltkDriver {
                     field.set_value("");
                 }
                 if !activation_complete(
-                    &c.state(),
+                    &state,
                     &text[0],
                     [&text[1], &text[2]],
                     [&text[3], &text[4]],
@@ -922,6 +953,7 @@ impl FltkDriver {
                         activation_code,
                         new_pin1,
                         new_pin2,
+                        expected_serial: state.card_serial,
                     });
                 }
             });
@@ -993,6 +1025,7 @@ impl FltkDriver {
                     c.handle_intent(UserIntent::SignDocuments {
                         pin2: None,
                         expected_serial: None,
+                        expected_batch_revision: Some(state.batch_revision),
                     });
                     return;
                 }
@@ -1005,6 +1038,7 @@ impl FltkDriver {
                 limit_digits(&mut prompt.input, window::signing_pin_max_length(&state));
                 *prompt.target_key.borrow_mut() = Some(target_key);
                 *prompt.target_serial.borrow_mut() = Some(target_serial);
+                prompt.target_batch_revision.set(Some(state.batch_revision));
                 prompt.input.set_value("");
                 set_active(&mut prompt.sign_button, false);
                 prompt.window.set_pos(
@@ -1096,6 +1130,7 @@ fn close_pin2_prompt(prompt: &mut Pin2Prompt) {
     prompt.input.set_value("");
     *prompt.target_key.borrow_mut() = None;
     *prompt.target_serial.borrow_mut() = None;
+    prompt.target_batch_revision.set(None);
     set_active(&mut prompt.sign_button, false);
     prompt.window.hide();
 }
@@ -1107,7 +1142,29 @@ fn submit_pin2_prompt(
 ) {
     let state = memory.borrow().last.clone();
     let current_key = window::local_card_identity_key(&state);
-    if !window::can_sign(&state) || current_key != *prompt.target_key.borrow() {
+    let expected_serial = prompt.target_serial.borrow().clone();
+    let expected_batch_revision = prompt.target_batch_revision.get();
+    if current_key != *prompt.target_key.borrow() {
+        close_pin2_prompt(prompt);
+        if expected_serial.is_some() {
+            controller.handle_intent(UserIntent::SignDocuments {
+                pin2: None,
+                expected_serial,
+                expected_batch_revision: None,
+            });
+        }
+        return;
+    }
+    if expected_batch_revision.is_some_and(|rev| rev != state.batch_revision) {
+        close_pin2_prompt(prompt);
+        controller.handle_intent(UserIntent::SignDocuments {
+            pin2: None,
+            expected_serial,
+            expected_batch_revision,
+        });
+        return;
+    }
+    if !window::can_sign(&state) {
         close_pin2_prompt(prompt);
         return;
     }
@@ -1115,7 +1172,6 @@ fn submit_pin2_prompt(
     if !window::pin2_entry_complete(&state, &typed) {
         return;
     }
-    let expected_serial = prompt.target_serial.borrow_mut().take();
     close_pin2_prompt(prompt);
     let Some(pin2) = to_pin_bytes(&typed) else {
         refineid_dev_errors::report!(Gui, "modal PIN 2 conversion failed", "invalid PIN bytes");
@@ -1124,6 +1180,7 @@ fn submit_pin2_prompt(
     controller.handle_intent(UserIntent::SignDocuments {
         pin2: Some(pin2),
         expected_serial,
+        expected_batch_revision,
     });
 }
 
@@ -1185,6 +1242,7 @@ fn build_pin2_prompt(
         sign_button,
         target_key: Rc::new(RefCell::new(None)),
         target_serial: Rc::new(RefCell::new(None)),
+        target_batch_revision: Rc::new(Cell::new(None)),
     };
 
     {
@@ -1370,6 +1428,7 @@ fn wire_pin_codes(
     }
     let mut shown = pin.clone();
     let c = Arc::clone(controller);
+    let memory = Rc::clone(memory);
     let mut action = pin.action.clone();
     action.set_callback(move |_| {
         let task = *shown.task.borrow();
@@ -1380,7 +1439,8 @@ fn wire_pin_codes(
         for input in &mut shown.inputs {
             input.set_value("");
         }
-        if !task.complete(&c.state(), text.each_ref().map(|entry| entry.as_str())) {
+        let state = memory.borrow().last.clone();
+        if !task.complete(&state, text.each_ref().map(|entry| entry.as_str())) {
             return;
         }
         let (Some(presented), Some(new_pin)) = (to_pin_bytes(&text[0]), to_pin_bytes(&text[1]))
@@ -1388,17 +1448,20 @@ fn wire_pin_codes(
             return;
         };
         let slot = task.manage_slot();
+        let expected_serial = state.card_serial;
         c.handle_intent(if task.uses_puk() {
             UserIntent::ReactivatePin {
                 slot,
                 puk: presented,
                 new_pin,
+                expected_serial,
             }
         } else {
             UserIntent::ChangePin {
                 slot,
                 current_pin: presented,
                 new_pin,
+                expected_serial,
             }
         });
     });
@@ -1429,12 +1492,27 @@ impl UiDriver for FltkDriver {
             window::signing_pin_max_length(state),
         );
         let prompt_target_changed = widgets.pin2_prompt.window.shown()
-            && window::local_card_identity_key(state) != *widgets.pin2_prompt.target_key.borrow();
+            && (window::local_card_identity_key(state) != *widgets.pin2_prompt.target_key.borrow()
+                || widgets
+                    .pin2_prompt
+                    .target_batch_revision
+                    .get()
+                    .is_some_and(|rev| rev != state.batch_revision));
         if !window::can_sign(state) || prompt_target_changed {
             close_pin2_prompt(&mut widgets.pin2_prompt);
+        } else if widgets.pin2_prompt.window.shown() {
+            let typed = Zeroizing::new(widgets.pin2_prompt.input.value());
+            set_active(
+                &mut widgets.pin2_prompt.sign_button,
+                window::pin2_entry_complete(state, &typed),
+            );
         }
 
         // Top status row: status box + right-side PIN Codes / remote box.
+        // Note: `status_box` intentionally remains shown in the horizontal
+        // `Flex` even when `!show_status_box` (only its border drawing is
+        // suppressed via `status_box_drawn`) so it acts as a flexible spacer
+        // keeping `remote_switch` right-aligned during `PairingPrompt`.
         let opens_pin_codes = window::toolbar_opens_pin_codes(state);
         let switches_remote = window::toolbar_switches_remote_use(state);
         let replaced = matches!(
@@ -1455,6 +1533,20 @@ impl UiDriver for FltkDriver {
         widgets.status_box_drawn.set(show_status_box);
         set_shown(&mut widgets.pin_codes_button, show_pin_codes);
         set_shown(&mut widgets.remote_switch, show_remote);
+
+        let displayed_status = if signing_in_flight {
+            window::SIGNING_DOCUMENT
+        } else if has_error {
+            state.status_message.as_str()
+        } else if has_result {
+            sign_result.as_str()
+        } else {
+            identity_text.as_str()
+        };
+        widgets.column.fixed(
+            &widgets.status_row,
+            status_row_height_for(displayed_status, has_error || has_result),
+        );
 
         widgets.remote_switch.set_value(state.remote_use);
         widgets.remote_switch.set_tooltip(&format!(
@@ -1544,6 +1636,13 @@ impl UiDriver for FltkDriver {
             content == WindowContent::Activation,
         );
         if content == WindowContent::Activation {
+            let current_key = window::local_card_identity_key(state);
+            if memory.activation_card_key != current_key {
+                memory.activation_card_key = current_key;
+                for input in &mut widgets.activation.inputs {
+                    input.set_value("");
+                }
+            }
             widgets
                 .activation
                 .heading
@@ -1556,6 +1655,8 @@ impl UiDriver for FltkDriver {
             {
                 limit_digits(input, limit);
             }
+        } else {
+            memory.activation_card_key = None;
         }
         if entered && content == WindowContent::Activation {
             let _ = widgets.activation.inputs[0].take_focus();

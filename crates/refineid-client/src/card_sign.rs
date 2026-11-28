@@ -622,6 +622,7 @@ where
         Ok(()) => sign_chain(
             &mut transport,
             slot,
+            false,
             &mut options,
             &input_bytes,
             input_sha256,
@@ -661,7 +662,14 @@ where
                     slot,
                     detail: format!("select pkcs15 app under SM: {e}"),
                 })?;
-            sign_chain(&mut sm, slot, &mut options, &input_bytes, input_sha256)?
+            sign_chain(
+                &mut sm,
+                slot,
+                true,
+                &mut options,
+                &input_bytes,
+                input_sha256,
+            )?
         }
         Err(e) => {
             return Err(SignErrorKind::CertUnavailable {
@@ -746,35 +754,67 @@ fn auth_err_to_sign_kind<TE: fmt::Display>(slot: SignSlot, error: AuthError<TE>)
 fn sign_chain<T: CardTransport>(
     transport: &mut T,
     slot: SignSlot,
+    secure_channel: bool,
     options: &mut SignOptions,
     input_bytes: &[u8],
     input_sha256: Sha256,
 ) -> Result<SignChainOutput, SignErrorKind> {
+    // Bind the live card serial before certificate discovery and preflight
+    // probes so a swap during discovery cannot associate card A's certificate
+    // with card B's serial. `read_token_info` selects `PKCS15_AID` + `EF.5032`
+    // without touching MF, so it is PACE-safe.
+    let bound = live_token_serial(transport)?;
+
+    // Resolve credential reference numbering before certificate discovery so
+    // EstEID uses ISO/IEC 7816-15 discovery (PACE-safe under `PKCS15_AID`) and
+    // FINEID reads its fixed slots without traversing `EF.DIR`.
+    let scheme = transport
+        .resolve_pin_reference_scheme()
+        .map_err(|e| auth_err_to_sign_kind(slot, e))?;
+
     let (cert_der, discovered_aid, discovered_key_ref) =
-        match slot.cert_slot() {
-            CertSlot::Authentication => transport
-                .read_authentication_certificate_and_profile()
-                .map(|(der, profile)| {
-                    let aid = profile.as_ref().map(|item| item.application_aid().clone());
-                    let key_ref = profile
-                        .as_ref()
-                        .map(|item| KeyRef::discovered_auth(item.auth_key_reference()));
-                    (der, aid, key_ref)
-                }),
-            CertSlot::Signature => {
-                transport
-                    .read_qualified_certificate_and_profile()
+        if scheme == PinReferenceScheme::Estonian {
+            match slot.cert_slot() {
+                CertSlot::Authentication => transport
+                    .discover_authentication_certificate(secure_channel)
                     .map(|(der, profile)| {
-                        let aid = profile.as_ref().map(|item| item.application_aid().clone());
-                        let key_ref = profile
-                            .as_ref()
-                            .map(|item| KeyRef::discovered_qualified(item.sign_key_reference()));
-                        (der, aid, key_ref)
-                    })
+                        (
+                            der,
+                            Some(profile.application_aid().clone()),
+                            Some(KeyRef::discovered_auth(profile.auth_key_reference())),
+                        )
+                    }),
+                CertSlot::Signature => transport
+                    .discover_qualified_signature_certificate(secure_channel)
+                    .map(|(der, profile)| {
+                        (
+                            der,
+                            Some(profile.application_aid().clone()),
+                            Some(KeyRef::discovered_qualified(profile.sign_key_reference())),
+                        )
+                    }),
+                other => transport
+                    .read_certificate(other)
+                    .map(|der| (der, None, None)),
             }
-            other => transport
-                .read_certificate(other)
-                .map(|der| (der, None, None)),
+        } else {
+            let primary = slot.cert_slot();
+            let fallback = match primary {
+                CertSlot::Authentication => Some(CertSlot::AuthenticationAlt),
+                CertSlot::Signature => Some(CertSlot::SignatureAlt),
+                _ => None,
+            };
+            match transport.read_certificate(primary) {
+                Ok(der) => Ok((der, None, None)),
+                Err(err)
+                    if refineid_lib_core::pkcs15::is_slot_absent_error(&err)
+                        && fallback.is_some() =>
+                {
+                    let alt = fallback.unwrap_or(primary);
+                    transport.read_certificate(alt).map(|der| (der, None, None))
+                }
+                Err(err) => Err(err),
+            }
         }
         .map_err(|e| SignErrorKind::CertUnavailable {
             slot,
@@ -789,16 +829,20 @@ fn sign_chain<T: CardTransport>(
     let cert = cert_owned.view();
     let cert_subject_cn = cert.subject.common_name();
 
-    // The reference numbering is the card's to declare (citizen
-    // S1 v4.2, organizational S4-2 v4.0, or Estonian eID), resolved by
-    // counter-safe probes before the typed PIN is spent.
-    let scheme = transport
-        .resolve_pin_reference_scheme()
-        .map_err(|e| auth_err_to_sign_kind(slot, e))?;
     let key_ref = match discovered_key_ref {
         Some(key_ref) => key_ref,
         None => slot.key_ref(scheme)?,
     };
+    if slot == SignSlot::Qualified
+        && scheme == PinReferenceScheme::Organizational
+        && !transport
+            .select_esign_directory()
+            .is_ok_and(|status| status.is_success())
+    {
+        return Err(SignErrorKind::Transport(
+            "select DF.ESIGN directory failed".to_owned(),
+        ));
+    }
     let status = transport
         .pin_status_with_scheme(slot.pin_slot(), scheme)
         .map_err(|e| auth_err_to_sign_kind(slot, e))?;
@@ -817,23 +861,38 @@ fn sign_chain<T: CardTransport>(
     {
         return Err(SignErrorKind::Pin2ChangeRequired);
     }
-    // The prompt is the one moment the card is out of the flow's hands,
-    // so the card that answers VERIFY must be the card that was checked.
-    let bound = live_token_serial(transport)?;
+    // Confirm the bound card survived discovery and probes before prompting,
+    // and again after the prompt before any credential leaves the host.
+    if live_token_serial(transport)? != bound {
+        return Err(SignErrorKind::DisplayedCard(
+            CARD_CHANGED_DURING_PROMPT.to_owned(),
+        ));
+    }
     let pin = options.pin.obtain().map_err(SignErrorKind::PinEntry)?;
     if live_token_serial(transport)? != bound {
         return Err(SignErrorKind::DisplayedCard(
             CARD_CHANGED_DURING_PROMPT.to_owned(),
         ));
     }
-    if let Some(aid) = discovered_aid.as_ref() {
+    // `live_token_serial` (`read_token_info`) leaves `PKCS15_AID` selected.
+    // Only issue an additional SELECT when the credential lives in a different
+    // discovered application or in Organizational `DF.ESIGN` (avoids needless
+    // `SELECT` on FINEID contactless PACE channels).
+    if let Some(aid) = discovered_aid.as_ref()
+        && aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID
+    {
         transport
             .select_core_application(aid)
             .map_err(|e| SignErrorKind::Transport(format!("select discovered application: {e}")))?;
-    } else {
-        transport
-            .select_pkcs15_application()
-            .map_err(|e| SignErrorKind::Transport(format!("select PKCS#15 application: {e}")))?;
+    } else if slot == SignSlot::Qualified
+        && scheme == PinReferenceScheme::Organizational
+        && !transport
+            .select_esign_directory()
+            .is_ok_and(|status| status.is_success())
+    {
+        return Err(SignErrorKind::Transport(
+            "select DF.ESIGN directory failed".to_owned(),
+        ));
     }
     // `verify_pin_with_scheme` delegates to `refineid-auth`, which re-checks
     // the retry floor and (for EstEID 2025 PIN 2) re-reads `DF 2F` inside the
@@ -1420,10 +1479,11 @@ mod tests {
         /// Two retries remaining on an Estonian card: above the 1-try floor.
         const TWO_TRIES: u8 = 2;
 
-        // Changed DF 2F == 01 at 2 tries remaining prompts once and proceeds past VERIFY.
+        // Changed DF 2F == 01 at 2 tries remaining prompts once, uses the
+        // directory-discovered key reference, and proceeds past VERIFY.
         let mut allowed_card = SyntheticCard::estonian(TWO_TRIES)?;
         allowed_card.pin2_changed = Some(true);
-        let backend = SyntheticBackend::one_reader(true, allowed_card);
+        let backend = SyntheticBackend::one_reader(true, allowed_card.clone());
         let dir = TempDir::new("estonian-sign-two-tries")?;
         let input = dir.write("message.txt", MESSAGE)?;
         let (pin, asked) = counting_source();
@@ -1445,6 +1505,11 @@ mod tests {
             "changed Estonian PIN 2 at 2 tries proceeds past VERIFY",
         )?;
         check(&prompts(&asked), &1, "prompts once for PIN2")?;
+        check(
+            &allowed_card.last_mse_key_ref(),
+            &crate::test_card::ESTONIAN_DISCOVERED_SIGN_KEY_REF,
+            "uses EF.PrKDF-discovered qualified key reference",
+        )?;
 
         // Changed DF 2F == 01 at 1 try remaining is refused by the retry floor before prompting.
         let mut floored_card = SyntheticCard::estonian(TRIES_BELOW_FLOOR)?;
@@ -1471,6 +1536,84 @@ mod tests {
             &floored_card.credential_or_sign_apdu_count(),
             &0,
             "zero credential or signing APDUs sent at 1 try",
+        )
+    }
+
+    #[test]
+    fn estonian_unreadable_df2f_allows_signing_for_pre_2025_cards() -> TestResult {
+        // Pre-2025 EstEID cards return 6A88 for GET DATA DF 2F (`pin2_changed = None`);
+        // live signing must not hard-block them.
+        let mut pre_2025 = SyntheticCard::estonian(PinReferenceScheme::Estonian.pin_retry_limit())?;
+        pre_2025.pin2_changed = None;
+        let backend = SyntheticBackend::one_reader(true, pre_2025.clone());
+        let dir = TempDir::new("estonian-pre-2025-sign")?;
+        let input = dir.write("message.txt", MESSAGE)?;
+        let (pin, asked) = counting_source();
+        let options = SignOptions {
+            input,
+            output: dir.path().join("signature.bin"),
+            pin,
+            save_cert: None,
+            reader_filter: None,
+            can: None,
+        };
+        let result = sign_with_slot(backend, SignSlot::Qualified, options);
+        check_true(
+            matches!(
+                result,
+                Err(SignErrorKind::LocalVerifyFailed(_)
+                    | SignErrorKind::UnexpectedSignatureLength(_))
+            ),
+            "pre-2025 card without DF 2F proceeds past VERIFY",
+        )?;
+        check(&prompts(&asked), &1, "prompts once for PIN2")?;
+        check(
+            &pre_2025.last_mse_key_ref(),
+            &crate::test_card::ESTONIAN_DISCOVERED_SIGN_KEY_REF,
+            "uses discovered qualified key reference",
+        )
+    }
+
+    #[test]
+    fn estonian_contactless_sign_chain_never_selects_mf() -> TestResult {
+        // Over PACE (`secure_channel = true`), MF traversal tears down the
+        // secure channel; verify qualified signing discovers the key/cert via
+        // AID-local `EF.ODF` and reaches MSE/PSO without ever selecting MF.
+        let mut card = SyntheticCard::estonian(PinReferenceScheme::Estonian.pin_retry_limit())?;
+        card.pin2_changed = Some(true);
+        card.forbid_mf_select = true;
+        let dir = TempDir::new("estonian-pace-sign")?;
+        let input = dir.write("message.txt", MESSAGE)?;
+        let (pin, asked) = counting_source();
+        let mut options = SignOptions {
+            input,
+            output: dir.path().join("signature.bin"),
+            pin,
+            save_cert: None,
+            reader_filter: None,
+            can: None,
+        };
+        let result = sign_chain(
+            &mut card,
+            SignSlot::Qualified,
+            true,
+            &mut options,
+            MESSAGE,
+            Sha256::of(MESSAGE),
+        );
+        check_true(
+            matches!(
+                result,
+                Err(SignErrorKind::LocalVerifyFailed(_)
+                    | SignErrorKind::UnexpectedSignatureLength(_))
+            ),
+            "PACE-safe sign_chain proceeds past VERIFY without SELECT MF",
+        )?;
+        check(&prompts(&asked), &1, "prompts once for PIN2")?;
+        check(
+            &card.last_mse_key_ref(),
+            &crate::test_card::ESTONIAN_DISCOVERED_SIGN_KEY_REF,
+            "uses discovered qualified key reference over PACE",
         )
     }
 }

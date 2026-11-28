@@ -333,6 +333,9 @@ pub struct UiState {
     pub pdf_documents: Vec<PathBuf>,
     /// Active signature format.
     pub sign_format: SignFormat,
+    /// Monotonic revision incremented on every document-queue or format change,
+    /// binding modal PIN 2 prompts to the exact batch and format shown.
+    pub batch_revision: u64,
     /// Outcome of the last signing operation.
     pub sign_result: Option<String>,
 
@@ -380,6 +383,7 @@ impl Default for UiState {
             card_unread: false,
             pdf_documents: Vec::new(),
             sign_format: SignFormat::Pades,
+            batch_revision: 0,
             sign_result: None,
             pairing: None,
             phone: None,
@@ -401,6 +405,8 @@ pub enum UserIntent {
         new_pin1: PinBytes,
         /// New PIN2 bytes.
         new_pin2: PinBytes,
+        /// Serial of the local card shown when activation was entered.
+        expected_serial: Option<TokenSerial>,
     },
     /// Change an existing PIN.
     ChangePin {
@@ -410,6 +416,8 @@ pub enum UserIntent {
         current_pin: PinBytes,
         /// New PIN bytes.
         new_pin: PinBytes,
+        /// Serial of the local card shown when the form was filled in.
+        expected_serial: Option<TokenSerial>,
     },
     /// Reactivate a locked PIN using the PUK.
     ReactivatePin {
@@ -419,6 +427,8 @@ pub enum UserIntent {
         puk: PinBytes,
         /// New PIN bytes.
         new_pin: PinBytes,
+        /// Serial of the local card shown when the form was filled in.
+        expected_serial: Option<TokenSerial>,
     },
     /// Open the contactless card in the reader with its card access number.
     EnterCan(Can),
@@ -440,6 +450,10 @@ pub enum UserIntent {
         /// modal PIN 2 prompt; verified before touching PC/SC so a card swap
         /// while the prompt is open cannot present Card A's PIN to Card B.
         expected_serial: Option<TokenSerial>,
+        /// Document-queue and format revision captured when the modal PIN 2
+        /// prompt opened; verified before signing so a queue or format change
+        /// while open cannot sign a different batch.
+        expected_batch_revision: Option<u64>,
     },
     /// Pair with the phone showing this code.
     StartPairing {
