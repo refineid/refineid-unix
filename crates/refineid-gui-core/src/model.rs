@@ -92,10 +92,14 @@ impl ManagedCard {
 
     /// Whether a change with the current PIN passes the retry floor for
     /// `slot`: within the card profile's safe retry counts, or already
-    /// verified.
+    /// verified (never locked or exhausted).
     pub fn pin_change_available(&self, slot: PinSlot, status: Option<&PinStatus>) -> bool {
         let scheme = self.report.pin_reference_scheme;
-        status.is_some_and(|&status| check_retry_floor(slot, status, scheme).is_ok())
+        status.is_some_and(|&status| {
+            !matches!(status, PinStatus::Locked)
+                && !matches!(status, PinStatus::Remaining(retries) if retries.is_exhausted())
+                && check_retry_floor(slot, status, scheme).is_ok()
+        })
     }
 
     /// Whether the card requires changing its initial Signature PIN 2 before

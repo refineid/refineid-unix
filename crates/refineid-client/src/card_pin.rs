@@ -574,18 +574,42 @@ pub fn establish_card_session(
         .map(refineid_lib_core::identity::render_token_serial)
         .ok_or(CardPinError::TokenSerialUnavailable)?;
 
+    // `establish_card_session` runs on a plain contact PC/SC session
+    // (`backend.open_session`, never PACE), so `EF.DIR` fallback on slot-absent
+    // is safe here. Propagate non-slot-absent discovery errors and always
+    // restore `PKCS15_AID` before reading the authentication certificate.
     let qualified_aid = if numbering == PinReferenceScheme::Estonian {
-        let aid = transport
-            .discover_qualified_signature_certificate(false)
-            .ok()
-            .map(|(_, profile)| profile.application_aid().clone())
-            .filter(|aid| aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID);
-        if aid.is_some() {
-            transport
-                .select_pkcs15_application()
-                .map_err(|e| CardPinError::Pkcs15Select(format!("{e}")))?;
-        }
-        aid
+        let standard_aid = refineid_lib_core::apdu::primitives::Aid::from_slice(
+            refineid_lib_core::pkcs15::PKCS15_AID,
+        )
+        .map_err(|e| CardPinError::Pkcs15Select(format!("{e}")))?;
+        let discovered = match transport.discover_qualified_signature_profile(&standard_aid) {
+            Ok(profile) => Some(profile),
+            Err(err) if refineid_lib_core::pkcs15::is_slot_absent_error(&err) => {
+                match transport.discover_estonian_qualified_signature_profile() {
+                    Ok(profile) => Some(profile),
+                    Err(dir_err) if refineid_lib_core::pkcs15::is_slot_absent_error(&dir_err) => {
+                        None
+                    }
+                    Err(dir_err) => {
+                        return Err(CardPinError::Transport(format!(
+                            "EstEID qualified profile discovery: {dir_err}"
+                        )));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(CardPinError::Transport(format!(
+                    "EstEID qualified profile discovery: {err}"
+                )));
+            }
+        };
+        transport
+            .select_pkcs15_application()
+            .map_err(|e| CardPinError::Pkcs15Select(format!("{e}")))?;
+        discovered
+            .map(|profile| profile.application_aid().clone())
+            .filter(|aid| aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID)
     } else {
         None
     };
@@ -751,11 +775,11 @@ pub(crate) fn probe_unblock_gate_for_cli(
         .select_pkcs15_application()
         .map_err(|error| CardPinError::Pkcs15Select(format!("{error}")))?;
     re_verify_session(&mut transport, ctx.bound_serial())?;
-    select_pin2_application_if_needed(&mut transport, ctx, slot.as_pin_slot())?;
     unblock_gate(
         transport.puk_status_with_scheme(ctx.numbering()).ok(),
         ctx.numbering(),
     )?;
+    select_pin2_application_if_needed(&mut transport, ctx, slot.as_pin_slot())?;
     Ok(transport
         .pin_status_with_scheme(slot.as_pin_slot(), ctx.numbering())
         .ok())
@@ -873,7 +897,6 @@ pub fn unblock_pin_first(
 
     let slot = options.slot.as_pin_slot();
     let numbering = ctx.numbering();
-    select_pin2_application_if_needed(&mut transport, &ctx, slot)?;
     unblock_gate(transport.puk_status_with_scheme(numbering).ok(), numbering)?;
 
     re_verify_session(&mut transport, ctx.bound_serial())?;

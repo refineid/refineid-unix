@@ -188,21 +188,32 @@ const SHORT_TLV_OVERHEAD: usize = 2;
 const UNSET_KEY_REF: u8 = 0x00;
 /// Status word returned when an MF selection violates a PACE secure channel.
 const PACE_CHANNEL_LOST_SW: u16 = 0x6999;
-/// Extra leading PIN-counter TLV emitted before `DF 2F` in EstEID GET DATA.
+/// High tag byte of the leading EstEID PIN-counter TLV (`DF 21`).
 const TAG_PIN_COUNTER_HI: u8 = 0xDF;
+/// Low tag byte of the leading EstEID PIN-counter TLV (`DF 21`).
 const TAG_PIN_COUNTER_LO: u8 = 0x21;
+/// Payload length of the leading EstEID PIN-counter TLV (`4`).
 const PIN_COUNTER_TLV_LEN: u8 = 0x04;
+/// EstEID PIN-counter byte indicating an unlimited usage counter (`FF`).
 const PIN_COUNTER_UNLIMITED: u8 = 0xFF;
+/// EstEID PIN-counter unblock-allowance byte (`A5`).
 const PIN_COUNTER_UNBLOCK: u8 = 0xA5;
+/// EstEID PIN-counter method reference for Signature PIN 2 (`82`).
 const PIN_COUNTER_PIN2_METHOD: u8 = 0x82;
-/// Full `P1=08` EstEID auth cert path below MF (`ADF1/3411`).
+/// DER short-form maximum single-byte length (`127`).
+const DER_SHORT_LEN_MAX: usize = 0x7F;
+/// DER long-form single-byte length prefix (`81`).
+const DER_LONG_LEN_1: u8 = 0x81;
+/// DER long-form two-byte length prefix (`82`).
+const DER_LONG_LEN_2: u8 = 0x82;
+/// Full `P1=08` EstEID auth cert path below MF (`ADF1/3401`).
 const ESTONIAN_AUTH_CERT_PATH: [u8; FID_LEN + FID_LEN] = [
     FID_ADF1[0],
     FID_ADF1[1],
     FID_ESTONIAN_AUTH_CERT[0],
     FID_ESTONIAN_AUTH_CERT[1],
 ];
-/// Full `P1=08` EstEID sign cert path below MF (`ADF2/3421`).
+/// Full `P1=08` EstEID sign cert path below MF (`ADF2/341F`).
 const ESTONIAN_SIGN_CERT_PATH: [u8; FID_LEN + FID_LEN] = [
     FID_ADF2[0],
     FID_ADF2[1],
@@ -211,9 +222,19 @@ const ESTONIAN_SIGN_CERT_PATH: [u8; FID_LEN + FID_LEN] = [
 ];
 
 fn ber_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len().saturating_add(SHORT_TLV_OVERHEAD));
+    let mut out = Vec::with_capacity(value.len().saturating_add(SHORT_TLV_OVERHEAD + FID_LEN));
     out.push(tag);
-    out.push(u8::try_from(value.len()).unwrap_or(u8::MAX));
+    if value.len() <= DER_SHORT_LEN_MAX {
+        if let Ok(len) = u8::try_from(value.len()) {
+            out.push(len);
+        }
+    } else if let Ok(len) = u8::try_from(value.len()) {
+        out.push(DER_LONG_LEN_1);
+        out.push(len);
+    } else if let Ok(len) = u16::try_from(value.len()) {
+        out.push(DER_LONG_LEN_2);
+        out.extend_from_slice(&len.to_be_bytes());
+    }
     out.extend_from_slice(value);
     out
 }
@@ -473,7 +494,7 @@ impl SyntheticCard {
         }
         if ins == Some(GET_DATA_INS) && self.scheme == PinReferenceScheme::Estonian {
             if apdu != ESTONIAN_PIN2_GET_DATA_APDU {
-                return respond(Vec::new(), StatusWord::ReferenceDataNotFound);
+                return respond(Vec::new(), StatusWord::WrongParametersP1P2);
             }
             if let Some(changed) = self.pin2_changed {
                 let flag = if changed {
@@ -547,17 +568,27 @@ impl SyntheticCard {
         if ins == Some(MSE_INS) {
             self.credential_or_sign_apdus
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.last_mse_key_ref
+                .store(UNSET_KEY_REF, std::sync::atomic::Ordering::SeqCst);
             let data_len = usize::from(apdu.get(SELECT_LC_INDEX).copied().unwrap_or(0));
             let data = apdu
                 .get(APDU_DATA_INDEX..APDU_DATA_INDEX.saturating_add(data_len))
                 .unwrap_or(&[]);
-            for window in data.windows(SHORT_TLV_OVERHEAD + 1) {
-                if window[0] == MSE_KEY_REF_TAG && window[1] == MSE_KEY_REF_LEN {
-                    self.last_mse_key_ref.store(
-                        window[SHORT_TLV_OVERHEAD],
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+            let mut offset = 0usize;
+            while let (Some(&tag), Some(&len)) = (data.get(offset), data.get(offset + 1)) {
+                let value_start = offset.saturating_add(SHORT_TLV_OVERHEAD);
+                let value_end = value_start.saturating_add(usize::from(len));
+                if value_end > data.len() {
+                    break;
                 }
+                if tag == MSE_KEY_REF_TAG
+                    && len == MSE_KEY_REF_LEN
+                    && let Some(&key_ref) = data.get(value_start)
+                {
+                    self.last_mse_key_ref
+                        .store(key_ref, std::sync::atomic::Ordering::SeqCst);
+                }
+                offset = value_end;
             }
             return respond(Vec::new(), StatusWord::Success);
         }

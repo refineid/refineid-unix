@@ -669,7 +669,6 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
     let discovered_slots = read_all_cert_slots(transport, secure_channel, pin_reference_scheme)?;
     let slot_ders = discovered_slots.certs;
     let qualified_aid = discovered_slots.qualified_aid;
-    let mut selected_aid = discovered_slots.selected_aid;
     // PIN status probes (counter-safe empty-Lc VERIFY form).
     // Best-effort; failure surfaces as `None`.
     //
@@ -679,15 +678,14 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
     // make the next protected command fail with 6999, so PUK
     // and the DF.5016-only policy/changed probes stay disabled
     // on a secure channel.
-    if pin_reference_scheme == PinReferenceScheme::Estonian
-        && selected_aid
-            .as_ref()
-            .is_some_and(|aid| aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID)
-    {
+    //
+    // On EstEID cards, discovery (including contact `EF.DIR` fallback on an
+    // absent slot) can leave the card outside `PKCS15_AID`, so unconditionally
+    // re-select `PKCS15_AID` before probing PIN 1 and PUK.
+    if pin_reference_scheme == PinReferenceScheme::Estonian {
         transport
             .select_pkcs15_application()
             .map_err(|e| CardCheckError::CertRead(format!("re-select pkcs15 app: {e}")))?;
-        selected_aid = None;
     }
     let pin1 = transport
         .pin_status_with_scheme(PinSlot::Pin1, pin_reference_scheme)
@@ -695,6 +693,7 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
     let puk = (!secure_channel || pin_reference_scheme == PinReferenceScheme::Estonian)
         .then(|| transport.puk_status_with_scheme(pin_reference_scheme).ok())
         .flatten();
+    let mut selected_qualified_aid = false;
     if pin_reference_scheme == PinReferenceScheme::Estonian
         && let Some(aid) = qualified_aid.as_ref()
         && aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID
@@ -702,7 +701,7 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
         transport
             .select_core_application(aid)
             .map_err(|e| CardCheckError::CertRead(format!("select qualified app: {e}")))?;
-        selected_aid = Some(aid.clone());
+        selected_qualified_aid = true;
     }
     let pin2 = transport
         .pin_status_with_scheme(PinSlot::Pin2, pin_reference_scheme)
@@ -739,11 +738,7 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
                 .flatten()
         })
         .flatten();
-    if pin_reference_scheme == PinReferenceScheme::Estonian
-        && selected_aid
-            .as_ref()
-            .is_some_and(|aid| aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID)
-    {
+    if selected_qualified_aid {
         let _ = transport.select_pkcs15_application();
     }
     if secure_channel && pin_reference_scheme != PinReferenceScheme::Estonian {
@@ -770,7 +765,6 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
 struct DiscoveredCertSlots {
     certs: Vec<SlotDer>,
     qualified_aid: Option<refineid_lib_core::apdu::primitives::Aid>,
-    selected_aid: Option<refineid_lib_core::apdu::primitives::Aid>,
 }
 
 fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
@@ -784,11 +778,9 @@ fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
         // (`EF.ODF` inside `PKCS15_AID`, falling back to `EF.DIR` only on
         // contact); skip fixed FINEID FIDs so PACE stays intact and fixed
         // slots can never shadow directory-discovered certificates.
-        let mut selected_aid = None;
         let mut qualified_aid = None;
         match transport.discover_authentication_certificate(secure_channel) {
             Ok((der, profile)) => {
-                selected_aid = Some(profile.application_aid().clone());
                 slot_ders.push(SlotDer {
                     slot: CertSlot::Authentication,
                     discovered_fid: Some(*profile.auth_cert_path().file().as_bytes()),
@@ -800,9 +792,7 @@ fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
         }
         match transport.discover_qualified_signature_certificate(secure_channel) {
             Ok((der, profile)) => {
-                let aid = profile.application_aid().clone();
-                selected_aid = Some(aid.clone());
-                qualified_aid = Some(aid);
+                qualified_aid = Some(profile.application_aid().clone());
                 slot_ders.push(SlotDer {
                     slot: CertSlot::Signature,
                     discovered_fid: Some(*profile.sign_cert_path().file().as_bytes()),
@@ -815,7 +805,6 @@ fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
         return Ok(DiscoveredCertSlots {
             certs: slot_ders,
             qualified_aid,
-            selected_aid,
         });
     }
 
@@ -852,7 +841,6 @@ fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
     Ok(DiscoveredCertSlots {
         certs: slot_ders,
         qualified_aid: None,
-        selected_aid: None,
     })
 }
 
@@ -1727,10 +1715,18 @@ impl CardCheckReport {
                             f,
                             "                         Change PIN 2 so you can sign documents."
                         )?;
-                    } else {
+                    } else if matches!(
+                        self.pin2,
+                        Some(PinStatus::Remaining(retries)) if retries.get() == 1
+                    ) {
                         writeln!(
                             f,
                             "                         Signature PIN 2 is on its last attempt; reset PIN 2 with the PUK before signing."
+                        )?;
+                    } else {
+                        writeln!(
+                            f,
+                            "                         Signature PIN 2 counter could not be verified; check PIN 2 status before signing."
                         )?;
                     }
                 }

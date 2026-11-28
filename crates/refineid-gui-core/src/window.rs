@@ -671,7 +671,9 @@ impl Recovery {
                     None
                 }
             }
-            None if state.pin2_requires_change_before_signing => Some(PinTask::ChangePin2),
+            None if state.pin2_requires_change_before_signing && state.pin2_change_available => {
+                Some(PinTask::ChangePin2)
+            }
             None => Some(PinTask::ChangePin1),
         }
     }
@@ -1423,5 +1425,29 @@ mod tests {
         overridden.pin_lengths = Some(CardPinLengths::not_listed(PinReferenceScheme::Citizen));
         assert!(!pin2_entry_complete(&overridden, "12345"));
         assert!(pin2_entry_complete(&overridden, "123456"));
+
+        // Blocked / zero-attempt PINs are never offered as changeable, and
+        // `initial_task_for` never opens on a disabled Change PIN 2 tab.
+        const SAFE_RETRIES: u8 = 2;
+        let est_card = &overridden.cards[0];
+        assert!(!est_card.pin_change_available(PinSlot::Pin1, Some(&PinStatus::Locked)));
+        assert!(
+            !est_card.pin_change_available(PinSlot::Pin2, Some(&PinStatus::Remaining(retries(0))))
+        );
+        assert!(
+            !est_card.pin_change_available(PinSlot::Pin2, Some(&PinStatus::Remaining(retries(1))))
+        );
+        assert!(est_card.pin_change_available(
+            PinSlot::Pin2,
+            Some(&PinStatus::Remaining(retries(SAFE_RETRIES)))
+        ));
+
+        let mut unchangeable_pin2 = local_card_state();
+        unchangeable_pin2.pin2_requires_change_before_signing = true;
+        unchangeable_pin2.pin2_change_available = false;
+        assert_eq!(
+            Recovery::initial_task_for(&unchangeable_pin2),
+            Some(PinTask::ChangePin1)
+        );
     }
 }
