@@ -118,9 +118,61 @@ else
 fi
 install -d "$POLICY_DIR" "$DESTDIR$PREFIX/libexec/refineid" "$AUTOSTART_DIR"
 INSTALLED_POLICY_DIR="${POLICY_DIR#"$DESTDIR"}"
-printf '{\n  "policies": {\n    "SecurityDevices": {\n      "RefineID": "%s"\n    }\n  }\n}\n' \
-    "$MODULE" \
-    > "$POLICY_DIR/policies.json"
+cat > "$POLICY_DIR/policies.json" <<EOF
+{
+  "policies": {
+    "SecurityDevices": {
+      "RefineID": "$MODULE"
+    },
+    "ExtensionSettings": {
+      "{e68418bc-f2b0-4459-a9ea-3e72b6751b07}": {
+        "installation_mode": "normal_installed",
+        "install_url": "https://addons.mozilla.org/firefox/downloads/latest/web-eid-webextension/latest.xpi"
+      }
+    }
+  }
+}
+EOF
+# Native messaging host (`eu.webeid`) for the official Web eID browser extension.
+WEBEID_WRAPPER="$DESTDIR$PREFIX/libexec/refineid/refineid-webeid"
+cat > "$WEBEID_WRAPPER" <<EOF
+#!/bin/sh
+# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+exec "$PREFIX/bin/refineid-gui" --web-eid
+EOF
+chmod 755 "$WEBEID_WRAPPER"
+WEBEID_INSTALLED_PATH="$PREFIX/libexec/refineid/refineid-webeid"
+if [ -d "$DESTDIR$PREFIX/lib/mozilla" ] || [ -d "$DESTDIR$PREFIX/lib/firefox" ]; then
+    MOZ_NMH_DIR="$DESTDIR$PREFIX/lib/mozilla/native-messaging-hosts"
+else
+    MOZ_NMH_DIR="$DESTDIR/usr/lib/mozilla/native-messaging-hosts"
+fi
+install -d "$MOZ_NMH_DIR"
+cat > "$MOZ_NMH_DIR/eu.webeid.json" <<EOF
+{
+  "name": "eu.webeid",
+  "description": "RefineID Web eID native application",
+  "path": "$WEBEID_INSTALLED_PATH",
+  "type": "stdio",
+  "allowed_extensions": [ "{e68418bc-f2b0-4459-a9ea-3e72b6751b07}" ]
+}
+EOF
+if [ -d "$DESTDIR$PREFIX/etc/chromium" ] || command -v chromium >/dev/null 2>&1; then
+    CHROMIUM_NMH_DIR="$DESTDIR$PREFIX/etc/chromium/native-messaging-hosts"
+    install -d "$CHROMIUM_NMH_DIR"
+    cat > "$CHROMIUM_NMH_DIR/eu.webeid.json" <<EOF
+{
+  "name": "eu.webeid",
+  "description": "RefineID Web eID native application",
+  "path": "$WEBEID_INSTALLED_PATH",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://gnmckgbandlkacikdndelhfghdejfido/",
+    "chrome-extension://ncibgoaomkmdpilpocfeponihegamlic/"
+  ]
+}
+EOF
+fi
 # OpenBSD confines both browsers with unveil(2); the module in the main
 # process reads and locks the phone pairings under the user's
 # configuration directory. Each browser spells that directory its own way.

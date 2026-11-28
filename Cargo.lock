@@ -1996,6 +1996,7 @@ dependencies = [
  "rpassword",
  "rustix",
  "rustls",
+ "serde_json",
  "sha2 0.11.1",
  "tokio",
  "zeroize",
@@ -2106,10 +2107,13 @@ name = "refineid-gui-gtk4"
 version = "26.11.28"
 dependencies = [
  "gtk4",
+ "refineid-client",
  "refineid-dev-errors",
  "refineid-gui-core",
  "refineid-lib-core",
+ "refineid-lib-pcsc",
  "refineid-rapp-core",
+ "serde_json",
  "zeroize",
 ]
 

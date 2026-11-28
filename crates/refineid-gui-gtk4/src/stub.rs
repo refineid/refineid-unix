@@ -40,3 +40,11 @@ impl UiDriver for Gtk4Driver {
         Ok(())
     }
 }
+
+/// macOS stub for the Unix GTK 4 Web eID native messaging host.
+pub mod webeid {
+    /// Report unsupported platform on macOS (macOS uses the Safari extension in `refineid-apple`).
+    pub fn run_web_eid() -> Result<(), Box<dyn std::error::Error>> {
+        Err("GTK 4 Web eID native host is supported on FreeBSD and Linux.".into())
+    }
+}

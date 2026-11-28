@@ -47,13 +47,28 @@ fn run_gtk4(pair: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "gtk4")]
+fn run_web_eid() -> Result<(), Box<dyn std::error::Error>> {
+    refineid_gui_gtk4::webeid::run_web_eid()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    let invoked_as_webeid = args
+        .first()
+        .and_then(|arg0| std::path::Path::new(arg0).file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "refineid-webeid");
     let mut explicit_driver = None;
     let mut pair = false;
+    let mut web_eid = invoked_as_webeid;
 
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
+        if arg == "--web-eid" {
+            web_eid = true;
+            continue;
+        }
         if arg == "--pair" {
             pair = true;
             continue;
@@ -70,6 +85,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if !arg.starts_with('-') {
             explicit_driver = Some(arg.as_str());
+        }
+    }
+
+    if web_eid {
+        #[cfg(feature = "gtk4")]
+        {
+            let ran = run_web_eid();
+            refineid_dev_errors::flush!();
+            return ran;
+        }
+        #[cfg(not(feature = "gtk4"))]
+        {
+            const USAGE_EXIT_CODE: i32 = 2;
+            eprintln!("Web eID native host requires refineid-gui built with the 'gtk4' feature.");
+            std::process::exit(USAGE_EXIT_CODE);
         }
     }
 
