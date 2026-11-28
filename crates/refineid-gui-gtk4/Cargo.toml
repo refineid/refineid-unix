@@ -21,5 +21,6 @@ gtk4 = { workspace = true, features = ["v4_10"] }
 refineid-client = { path = "../refineid-client", version = "26" }
 refineid-dev-errors.workspace = true
 refineid-lib-pcsc.workspace = true
+rustix = { workspace = true, features = ["stdio", "fs"] }
 serde_json.workspace = true
 zeroize.workspace = true

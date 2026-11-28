@@ -23,11 +23,13 @@
 //! - Commands: `authenticate`, `get-signing-certificate`, `sign`, and `quit`.
 //! - Counter-safe preflight inspection, 1-try retry floor enforcement,
 //!   EstEID 2025 initial PIN 2 change enforcement (`DF 2F == 00`),
-//!   card-swap verification across the PIN prompt, and fail-closed local
-//!   signature verification against the card's certificate public key.
+//!   atomic `PinSequence` PC/SC transaction with serial + certificate re-check
+//!   across the PIN prompt, card reset on post-VERIFY failure, and fail-closed
+//!   local signature verification against the card's certificate public key.
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::net::Ipv6Addr;
 
 use refineid_lib_core::apdu::primitives::Aid;
 use refineid_lib_core::auth::{
@@ -48,14 +50,17 @@ use refineid_lib_core::transport::CardTransport;
 use refineid_lib_core::x509::{
     Certificate, EcCurve, OwnedCert, PublicKeyAlgorithm, extract_rsa_public_key,
 };
+use refineid_lib_pcsc::PcscCard;
 use serde_json::{Value, json};
 
-/// Native application version advertised to `web-eid-webextension`.
+/// Protocol compatibility version advertised in the startup handshake to
+/// `web-eid-webextension` (which compares major/minor against its required
+/// native app floor).
 pub const NATIVE_APP_VERSION: &str = "2.6.0";
 /// Web eID authentication token format identifier.
 pub const AUTH_TOKEN_FORMAT: &str = "web-eid:1.0";
-/// Web eID `appVersion` URI embedded in authentication tokens.
-pub const APP_VERSION_URL: &str = "https://web-eid.eu/web-eid-app/releases/2.6.0";
+/// RefineID provenance URI prefix embedded in `appVersion`.
+const APP_VERSION_PREFIX: &str = "https://refineid.fi/releases/unix/";
 
 /// Web eID error code returned when the user cancels a dialog.
 pub const ERR_USER_CANCELLED: &str = "ERR_WEBEID_USER_CANCELLED";
@@ -76,6 +81,8 @@ const MIN_CHALLENGE_NONCE_LEN: usize = 44;
 const MAX_CHALLENGE_NONCE_LEN: usize = 128;
 /// Maximum display length for an HTTPS origin shown in a consent dialog.
 const MAX_ORIGIN_LEN: usize = 256;
+/// Standard HTTPS default port rejected in non-canonical origin strings.
+const HTTPS_DEFAULT_PORT: u16 = 443;
 /// SHA-256 digest byte length.
 const SHA256_BYTES: usize = 32;
 /// SHA-384 digest byte length.
@@ -88,27 +95,43 @@ const CONCATENATED_HASH_COUNT: usize = 2;
 const ESTONIAN_RETRY_LIMIT: u8 = 3;
 /// Standard FINEID pristine PIN retry limit.
 const FINEID_RETRY_LIMIT: u8 = 5;
-/// Retry count threshold at or below which RefineID refuses to spend a try.
-const RETRY_FLOOR_MINIMUM_PROCEED: u8 = 2;
+/// Minimum length of a trailing CN identifier token stripped from display names.
+const MIN_IDENTIFIER_LEN: usize = 6;
+/// Maximum length of a trailing CN identifier token stripped from display names.
+const MAX_IDENTIFIER_LEN: usize = 20;
 
-/// Validated HTTPS relying-party origin (`scheme://host[:port]`).
+/// Extension of [`CardTransport`] that can reset the card's verified security
+/// state if a signing command fails after `VERIFY` already succeeded.
+pub trait WebEidTransport: CardTransport {
+    /// Reset the card (e.g. `SCardReconnect(SCARD_RESET_CARD)`) so a verified
+    /// PIN state is never left behind after a post-VERIFY failure.
+    fn reset_after_verify(&mut self) {}
+}
+
+impl WebEidTransport for PcscCard {
+    fn reset_after_verify(&mut self) {
+        let _ = self.reset();
+    }
+}
+
+/// Validated canonical HTTPS relying-party origin (`https://host[:port]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebEidOrigin(String);
 
 impl WebEidOrigin {
-    /// Parse and validate a Web eID HTTPS origin string.
+    /// Parse and validate a canonical Web eID HTTPS origin string.
     ///
-    /// Rejects non-HTTPS schemes, userinfo (`@`), paths, queries, fragments,
-    /// control characters, whitespace, and overly long origins.
+    /// Rejects surrounding whitespace, non-HTTPS schemes, userinfo (`@`),
+    /// paths, queries, fragments, uppercase or non-LDH hostnames, malformed
+    /// IPv6 literals, and explicit `:443` default ports.
     pub fn parse(raw: &str) -> Result<Self, WebEidError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_ORIGIN_LEN
-            || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+        if raw.is_empty()
+            || raw.len() > MAX_ORIGIN_LEN
+            || !raw.bytes().all(|b| b.is_ascii_graphic())
         {
             return Err(WebEidError::invalid_argument("Invalid origin encoding"));
         }
-        let Some(authority) = trimmed.strip_prefix("https://") else {
+        let Some(authority) = raw.strip_prefix("https://") else {
             return Err(WebEidError::invalid_argument(
                 "Origin must use the https scheme",
             ));
@@ -124,12 +147,12 @@ impl WebEidOrigin {
                 "Origin must contain only scheme, host, and optional port",
             ));
         }
-        let host = if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(rest) = authority.strip_prefix('[') {
             let Some((ipv6, tail)) = rest.split_once(']') else {
                 return Err(WebEidError::invalid_argument("Malformed bracketed host"));
             };
-            if ipv6.is_empty() {
-                return Err(WebEidError::invalid_argument("Empty host in origin"));
+            if ipv6.parse::<Ipv6Addr>().is_err() {
+                return Err(WebEidError::invalid_argument("Invalid IPv6 host in origin"));
             }
             if let Some(port) = tail.strip_prefix(':') {
                 validate_port(port)?;
@@ -138,17 +161,16 @@ impl WebEidOrigin {
                     "Trailing characters in origin",
                 ));
             }
-            ipv6
-        } else if let Some((h, port)) = authority.rsplit_once(':') {
-            validate_port(port)?;
-            h
         } else {
-            authority
-        };
-        if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-            return Err(WebEidError::invalid_argument("Invalid host in origin"));
+            let host = if let Some((h, port)) = authority.split_once(':') {
+                validate_port(port)?;
+                h
+            } else {
+                authority
+            };
+            validate_hostname(host)?;
         }
-        Ok(Self(trimmed.to_owned()))
+        Ok(Self(raw.to_owned()))
     }
 
     /// Borrow the canonical HTTPS origin string.
@@ -162,11 +184,38 @@ fn validate_port(port: &str) -> Result<(), WebEidError> {
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
         return Err(WebEidError::invalid_argument("Invalid port in origin"));
     }
+    if port.starts_with('0') {
+        return Err(WebEidError::invalid_argument("Invalid port in origin"));
+    }
     let parsed: u16 = port
         .parse()
         .map_err(|_| WebEidError::invalid_argument("Port out of range"))?;
-    if parsed == 0 {
-        return Err(WebEidError::invalid_argument("Port zero is not allowed"));
+    if parsed == 0 || parsed == HTTPS_DEFAULT_PORT {
+        return Err(WebEidError::invalid_argument(
+            "Default or zero port is not allowed in canonical origin",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hostname(host: &str) -> Result<(), WebEidError> {
+    if host.is_empty() || host.starts_with('.') || host.contains("..") {
+        return Err(WebEidError::invalid_argument("Invalid host in origin"));
+    }
+    let trimmed_root = host.strip_suffix('.').unwrap_or(host);
+    if trimmed_root.is_empty() {
+        return Err(WebEidError::invalid_argument("Invalid host in origin"));
+    }
+    for label in trimmed_root.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(WebEidError::invalid_argument("Invalid hostname label"));
+        }
     }
     Ok(())
 }
@@ -260,13 +309,15 @@ impl WebEidCommand {
             .get("command")
             .and_then(Value::as_str)
             .ok_or_else(|| WebEidError::invalid_argument("Missing command name"))?;
+        if command == "quit" {
+            return Ok(Self::Quit);
+        }
         let args = obj
             .get("arguments")
             .and_then(Value::as_object)
             .ok_or_else(|| WebEidError::invalid_argument("Missing arguments object"))?;
 
         match command {
-            "quit" => Ok(Self::Quit),
             "authenticate" => parse_authenticate_args(args),
             "get-signing-certificate" => parse_get_signing_certificate_args(args),
             "sign" => parse_sign_args(args),
@@ -438,6 +489,25 @@ impl WebEidKeyProfile {
         }
     }
 
+    /// Whether this key profile and card scheme support signing `hash`.
+    #[must_use]
+    pub const fn supports_signing(
+        self,
+        scheme: PinReferenceScheme,
+        hash: WebEidHashFunction,
+    ) -> bool {
+        match (self, scheme, hash) {
+            (Self::EcdsaP384, _, _) => true,
+            (Self::EcdsaP256, _, WebEidHashFunction::Sha256) => true,
+            (Self::EcdsaP256, _, _) => false,
+            (Self::RsaPkcs1, PinReferenceScheme::Organizational, WebEidHashFunction::Sha256) => {
+                true
+            }
+            (Self::RsaPkcs1, PinReferenceScheme::Organizational, _) => false,
+            (Self::RsaPkcs1, _, _) => true,
+        }
+    }
+
     /// JWS algorithm name used in Web eID `authenticate` tokens.
     #[must_use]
     pub const fn auth_jws_algorithm(self) -> &'static str {
@@ -474,17 +544,21 @@ impl WebEidKeyProfile {
         }
     }
 
-    /// Supported signing algorithms advertised by `get-signing-certificate`.
+    /// Supported signing algorithms advertised by `get-signing-certificate`
+    /// for `scheme`, derived from [`Self::supports_signing`].
     #[must_use]
-    pub fn supported_signing_algorithms_json(self) -> Vec<Value> {
-        match self {
-            Self::EcdsaP384 | Self::RsaPkcs1 => vec![
-                self.signature_algorithm_json(WebEidHashFunction::Sha256),
-                self.signature_algorithm_json(WebEidHashFunction::Sha384),
-                self.signature_algorithm_json(WebEidHashFunction::Sha512),
-            ],
-            Self::EcdsaP256 => vec![self.signature_algorithm_json(WebEidHashFunction::Sha256)],
-        }
+    pub fn supported_signing_algorithms_json(self, scheme: PinReferenceScheme) -> Vec<Value> {
+        const CANDIDATES: &[WebEidHashFunction] = &[
+            WebEidHashFunction::Sha256,
+            WebEidHashFunction::Sha384,
+            WebEidHashFunction::Sha512,
+        ];
+        CANDIDATES
+            .iter()
+            .copied()
+            .filter(|&hash| self.supports_signing(scheme, hash))
+            .map(|hash| self.signature_algorithm_json(hash))
+            .collect()
     }
 }
 
@@ -531,25 +605,32 @@ pub fn handshake_message() -> Value {
     json!({ "version": NATIVE_APP_VERSION })
 }
 
+/// RefineID provenance URI embedded in authentication tokens.
+#[must_use]
+pub fn app_version_uri() -> String {
+    format!("{APP_VERSION_PREFIX}{}", refineid_lib_core::VERSION)
+}
+
 /// Read one native-messaging frame from `reader`.
 ///
 /// Returns `Ok(None)` when `reader` reaches clean EOF before the header (for
 /// example, when `web-eid-webextension` disconnects right after reading the
-/// version handshake for `web-eid:status`).
+/// version handshake for `web-eid:status`). Retries `EINTR` transparently.
 pub fn read_native_message<R: Read>(reader: &mut R) -> Result<Option<WebEidCommand>, WebEidError> {
     let mut header = [0u8; FRAME_HEADER_BYTES];
     let mut read_total = 0usize;
     while read_total < FRAME_HEADER_BYTES {
-        let n = reader
-            .read(&mut header[read_total..])
-            .map_err(|_| WebEidError::fatal("Failed reading native message header"))?;
-        if n == 0 {
-            if read_total == 0 {
-                return Ok(None);
+        match reader.read(&mut header[read_total..]) {
+            Ok(0) => {
+                if read_total == 0 {
+                    return Ok(None);
+                }
+                return Err(WebEidError::fatal("Truncated native message header"));
             }
-            return Err(WebEidError::fatal("Truncated native message header"));
+            Ok(n) => read_total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(WebEidError::fatal("Failed reading native message header")),
         }
-        read_total += n;
     }
     let length = u32::from_ne_bytes(header) as usize;
     if !(MIN_MESSAGE_BYTES..=MAX_MESSAGE_BYTES).contains(&length) {
@@ -611,11 +692,17 @@ pub fn authentication_signed_payload(
 pub fn signing_certificate_response(preview: &WebEidCardPreview) -> Value {
     json!({
         "certificate": refineid_doc_sign::base64::encode(&preview.cert_der),
-        "supportedSignatureAlgorithms": preview.key_profile.supported_signing_algorithms_json(),
+        "supportedSignatureAlgorithms": preview
+            .key_profile
+            .supported_signing_algorithms_json(preview.scheme),
     })
 }
 
 /// Counter-safe card inspection for `command` before prompting the user.
+///
+/// Validates card presence, credential selection, retry-floor safety,
+/// EstEID 2025 initial PIN 2 state (for signing operations), certificate match,
+/// and key/hash algorithm compatibility before any UI prompt or PIN entry.
 pub fn inspect_for_command<B>(
     backend: &B,
     command: &WebEidCommand,
@@ -628,7 +715,7 @@ where
         command,
         WebEidCommand::GetSigningCertificate { .. } | WebEidCommand::Sign { .. }
     );
-    let mut transport = open_single_card(backend)?;
+    let mut transport = open_single_card(backend, ReaderAccessCap::Read)?;
     let serial = read_live_serial(&mut transport)?;
     let scheme = transport
         .resolve_pin_reference_scheme()
@@ -664,20 +751,29 @@ where
         }
     }
 
-    if let WebEidCommand::Sign {
-        certificate_der, ..
-    } = command
-        && *certificate_der != cert_der
-    {
-        return Err(WebEidError::fatal(
-            "Inserted card does not match the requested signing certificate",
-        ));
-    }
-
     let owned = OwnedCert::from_der(&cert_der)
         .map_err(|_| WebEidError::fatal("Card certificate could not be parsed"))?;
     let cert = owned.view();
     let key_profile = WebEidKeyProfile::from_cert(&cert)?;
+
+    if let WebEidCommand::Sign {
+        certificate_der,
+        hash_function,
+        ..
+    } = command
+    {
+        if *certificate_der != cert_der {
+            return Err(WebEidError::fatal(
+                "Inserted card does not match the requested signing certificate",
+            ));
+        }
+        if !key_profile.supports_signing(scheme, *hash_function) {
+            return Err(WebEidError::invalid_argument(
+                "Card key does not support the requested hash function",
+            ));
+        }
+    }
+
     let holder_name = extract_holder_name(&cert);
     let retries_left = match status {
         PinStatus::Remaining(retries) => Some(retries.get()),
@@ -710,7 +806,9 @@ where
     })
 }
 
-/// Execute Web eID `authenticate` using `pin` against the card bound in `preview`.
+/// Execute Web eID `authenticate` inside a single atomic `PinSequence` PC/SC
+/// transaction, re-verifying both serial and certificate before `VERIFY` and
+/// resetting card security state on any failure after `VERIFY`.
 pub fn execute_authenticate<B>(
     backend: &B,
     preview: &WebEidCardPreview,
@@ -720,12 +818,15 @@ pub fn execute_authenticate<B>(
 ) -> Result<WebEidExecutionOutcome, WebEidError>
 where
     B: ReaderBackend,
-    B::Transport: CardTransport,
+    B::Transport: WebEidTransport,
 {
-    let mut transport = open_single_card(backend)?;
-    if read_live_serial(&mut transport)? != preview.serial {
-        return Err(WebEidError::fatal("Card changed during PIN entry"));
-    }
+    let hash_function = preview.key_profile.auth_hash_function();
+    let owned = OwnedCert::from_der(&preview.cert_der)
+        .map_err(|_| WebEidError::fatal("Card certificate could not be parsed"))?;
+    let cert = owned.view();
+
+    let mut transport = open_single_card(backend, ReaderAccessCap::PinSequence)?;
+    verify_card_unchanged(&mut transport, preview, false)?;
     select_key_context(
         &mut transport,
         false,
@@ -737,17 +838,13 @@ where
         return Ok(outcome);
     }
 
-    let hash_function = preview.key_profile.auth_hash_function();
     let signed_payload = authentication_signed_payload(origin, challenge_nonce, hash_function);
     let digest = match hash_function {
         WebEidHashFunction::Sha256 => Sha256::of(&signed_payload).as_bytes().to_vec(),
         WebEidHashFunction::Sha384 => Sha384::of(&signed_payload).as_bytes().to_vec(),
         WebEidHashFunction::Sha512 => Sha512::of(&signed_payload).as_bytes().to_vec(),
     };
-    let owned = OwnedCert::from_der(&preview.cert_der)
-        .map_err(|_| WebEidError::fatal("Card certificate could not be parsed"))?;
-    let cert = owned.view();
-    let raw_sig = sign_and_verify_digest(
+    let raw_sig = match sign_and_verify_digest(
         &mut transport,
         preview.key_ref,
         preview.scheme,
@@ -755,18 +852,26 @@ where
         hash_function,
         &digest,
         &cert,
-    )?;
+    ) {
+        Ok(sig) => sig,
+        Err(err) => {
+            transport.reset_after_verify();
+            return Err(err);
+        }
+    };
 
     Ok(WebEidExecutionOutcome::Succeeded(json!({
         "unverifiedCertificate": refineid_doc_sign::base64::encode(&preview.cert_der),
         "algorithm": preview.key_profile.auth_jws_algorithm(),
         "signature": refineid_doc_sign::base64::encode(&raw_sig),
         "format": AUTH_TOKEN_FORMAT,
-        "appVersion": APP_VERSION_URL,
+        "appVersion": app_version_uri(),
     })))
 }
 
-/// Execute Web eID `sign` over a pre-computed `hash` using `pin` against `preview`.
+/// Execute Web eID `sign` over a pre-computed `hash` inside an atomic
+/// `PinSequence` transaction, re-verifying serial + certificate before `VERIFY`
+/// and resetting card security state on any failure after `VERIFY`.
 pub fn execute_sign<B>(
     backend: &B,
     preview: &WebEidCardPreview,
@@ -776,17 +881,27 @@ pub fn execute_sign<B>(
 ) -> Result<WebEidExecutionOutcome, WebEidError>
 where
     B: ReaderBackend,
-    B::Transport: CardTransport,
+    B::Transport: WebEidTransport,
 {
     if hash.len() != hash_function.digest_len() {
         return Err(WebEidError::invalid_argument(
             "Hash length does not match hashFunction",
         ));
     }
-    let mut transport = open_single_card(backend)?;
-    if read_live_serial(&mut transport)? != preview.serial {
-        return Err(WebEidError::fatal("Card changed during PIN entry"));
+    if !preview
+        .key_profile
+        .supports_signing(preview.scheme, hash_function)
+    {
+        return Err(WebEidError::invalid_argument(
+            "Card key does not support the requested hash function",
+        ));
     }
+    let owned = OwnedCert::from_der(&preview.cert_der)
+        .map_err(|_| WebEidError::fatal("Card certificate could not be parsed"))?;
+    let cert = owned.view();
+
+    let mut transport = open_single_card(backend, ReaderAccessCap::PinSequence)?;
+    verify_card_unchanged(&mut transport, preview, true)?;
     select_key_context(
         &mut transport,
         true,
@@ -798,10 +913,7 @@ where
         return Ok(outcome);
     }
 
-    let owned = OwnedCert::from_der(&preview.cert_der)
-        .map_err(|_| WebEidError::fatal("Card certificate could not be parsed"))?;
-    let cert = owned.view();
-    let raw_sig = sign_and_verify_digest(
+    let raw_sig = match sign_and_verify_digest(
         &mut transport,
         preview.key_ref,
         preview.scheme,
@@ -809,7 +921,13 @@ where
         hash_function,
         hash,
         &cert,
-    )?;
+    ) {
+        Ok(sig) => sig,
+        Err(err) => {
+            transport.reset_after_verify();
+            return Err(err);
+        }
+    };
 
     Ok(WebEidExecutionOutcome::Succeeded(json!({
         "signature": refineid_doc_sign::base64::encode(&raw_sig),
@@ -817,7 +935,24 @@ where
     })))
 }
 
-fn open_single_card<B>(backend: &B) -> Result<B::Transport, WebEidError>
+fn verify_card_unchanged<T: CardTransport>(
+    transport: &mut T,
+    preview: &WebEidCardPreview,
+    is_signing: bool,
+) -> Result<(), WebEidError> {
+    if read_live_serial(transport)? != preview.serial {
+        return Err(WebEidError::fatal("Card changed during PIN entry"));
+    }
+    let (live_cert, _, _) = resolve_credential(transport, is_signing, preview.scheme)?;
+    if live_cert != preview.cert_der {
+        return Err(WebEidError::fatal(
+            "Card certificate changed during PIN entry",
+        ));
+    }
+    Ok(())
+}
+
+fn open_single_card<B>(backend: &B, access: ReaderAccessCap) -> Result<B::Transport, WebEidError>
 where
     B: ReaderBackend,
     B::Transport: CardTransport,
@@ -826,7 +961,7 @@ where
         .pick_single_reader(None)
         .map_err(|_| WebEidError::fatal("No supported identity card found in a reader"))?;
     backend
-        .open_session(&reader, ReaderAccessCap::Read)
+        .open_session(&reader, access)
         .map_err(|_| WebEidError::fatal("Could not open smart card session"))
 }
 
@@ -942,14 +1077,13 @@ fn verify_card_pin<T: CardTransport>(
     match outcome {
         VerifyOutcome::Ok => Ok(None),
         VerifyOutcome::WrongPin { retries_left } => {
-            let remaining = retries_left.get();
-            if remaining < RETRY_FLOOR_MINIMUM_PROCEED {
+            if check_retry_floor(slot, PinStatus::Remaining(retries_left), scheme).is_err() {
                 Err(WebEidError::fatal(
                     "PIN rejected; only one attempt left. Reset the PIN in RefineID.",
                 ))
             } else {
                 Ok(Some(WebEidExecutionOutcome::WrongPin {
-                    retries_left: remaining,
+                    retries_left: retries_left.get(),
                 }))
             }
         }
@@ -1105,14 +1239,63 @@ fn map_sign_error<E: fmt::Display>(_: SignError<E>) -> WebEidError {
     WebEidError::fatal("Card signing operation failed")
 }
 
-fn extract_holder_name(cert: &Certificate<'_>) -> String {
-    let given = cert.subject.given_names();
-    let surname = cert.subject.surname();
-    if let (Some(first), Some(last)) = (given.first.as_ref(), surname.as_ref()) {
-        return format!("{} {}", first.as_str(), last.as_str());
+fn is_identifier_token(token: &str) -> bool {
+    let len = token.chars().count();
+    (MIN_IDENTIFIER_LEN..=MAX_IDENTIFIER_LEN).contains(&len)
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && token.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn clean_common_name(common_name: &str) -> String {
+    let trimmed = common_name.trim();
+    if trimmed.contains(',') {
+        let segments: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.len() > 1
+            && let Some(last) = segments.last()
+            && is_identifier_token(last)
+        {
+            return segments[..segments.len() - 1].join(" ");
+        }
     }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() > 1
+        && let Some(last) = parts.last()
+        && is_identifier_token(last)
+    {
+        return parts[..parts.len() - 1].join(" ");
+    }
+    trimmed.to_owned()
+}
+
+fn extract_holder_name(cert: &Certificate<'_>) -> String {
     if let Some(cn) = cert.subject.common_name() {
-        return cn.as_str().to_owned();
+        let cleaned = clean_common_name(cn.as_str());
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(last) = cert.subject.surname() {
+        parts.push(last.to_string());
+    }
+    let given = cert.subject.given_names();
+    if let Some(first) = given.first.as_ref() {
+        parts.push(first.to_string());
+    }
+    if let Some(second) = given.second.as_ref() {
+        parts.push(second.to_string());
+    }
+    for extra in &given.additional {
+        parts.push(extra.to_string());
+    }
+    if !parts.is_empty() {
+        return parts.join(" ");
     }
     "Identity Card".to_owned()
 }
@@ -1124,9 +1307,11 @@ mod tests {
 
     const VALID_ORIGIN: &str = "https://tara.ria.ee";
     const VALID_NONCE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr";
+    const BELOW_MIN_FRAME_LEN: u32 = 2;
+    const ABOVE_MAX_FRAME_LEN: u32 = 9000;
 
     #[test]
-    fn origin_validation_accepts_https_and_rejects_invalid() -> TestResult {
+    fn origin_validation_accepts_canonical_https_and_rejects_invalid() -> TestResult {
         let ok = WebEidOrigin::parse(VALID_ORIGIN)?;
         check(ok.as_str(), VALID_ORIGIN, "valid origin")?;
         let with_port = WebEidOrigin::parse("https://example.com:8443")?;
@@ -1134,6 +1319,14 @@ mod tests {
             with_port.as_str(),
             "https://example.com:8443",
             "origin with port",
+        )?;
+        let ipv6 = WebEidOrigin::parse("https://[::1]:8443")?;
+        check(ipv6.as_str(), "https://[::1]:8443", "ipv6 origin")?;
+        let trailing_dot = WebEidOrigin::parse("https://example.com.")?;
+        check(
+            trailing_dot.as_str(),
+            "https://example.com.",
+            "fqdn trailing dot",
         )?;
 
         for bad in [
@@ -1143,6 +1336,13 @@ mod tests {
             "https://tara.ria.ee#frag",
             "https://user@tara.ria.ee",
             "https://tara.ria.ee:0",
+            "https://tara.ria.ee:443",
+            "https://tara.ria.ee:0443",
+            "https://a:b:8443",
+            "https://[not-ipv6]",
+            "https://UPPER.example.com",
+            " https://tara.ria.ee",
+            "https://tara.ria.ee ",
             "https://",
             "",
         ] {
@@ -1152,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_round_trip_and_eof() -> TestResult {
+    fn frame_round_trip_quit_and_eof() -> TestResult {
         let mut buf = Vec::new();
         let req = json!({
             "command": "authenticate",
@@ -1179,11 +1379,22 @@ mod tests {
         // Clean EOF after last message yields Ok(None).
         let eof = read_native_message(&mut cursor)?;
         check(&eof, &None, "clean EOF")?;
+
+        // Quit is accepted with or without an arguments object.
+        let quit_bare = json!({ "command": "quit" });
+        check(
+            &WebEidCommand::parse_value(&quit_bare)?,
+            &WebEidCommand::Quit,
+            "quit without arguments",
+        )?;
+        let quit_with_args = json!({ "command": "quit", "arguments": {} });
+        check(
+            &WebEidCommand::parse_value(&quit_with_args)?,
+            &WebEidCommand::Quit,
+            "quit with empty arguments",
+        )?;
         Ok(())
     }
-
-    const BELOW_MIN_FRAME_LEN: u32 = 2;
-    const ABOVE_MAX_FRAME_LEN: u32 = 9000;
 
     #[test]
     fn frame_rejects_out_of_bounds_length() -> TestResult {
@@ -1229,6 +1440,49 @@ mod tests {
     }
 
     #[test]
+    fn signing_algorithm_capabilities_match_scheme_and_key_profile() -> TestResult {
+        let org_rsa = WebEidKeyProfile::RsaPkcs1
+            .supported_signing_algorithms_json(PinReferenceScheme::Organizational);
+        check(&org_rsa.len(), &1, "org RSA advertises SHA-256 only")?;
+        check_true(
+            !WebEidKeyProfile::RsaPkcs1.supports_signing(
+                PinReferenceScheme::Organizational,
+                WebEidHashFunction::Sha384,
+            ),
+            "org RSA rejects SHA-384",
+        )?;
+        check_true(
+            !WebEidKeyProfile::EcdsaP256
+                .supports_signing(PinReferenceScheme::Citizen, WebEidHashFunction::Sha384),
+            "P-256 rejects SHA-384",
+        )?;
+        const ALL_SHA2_HASHES_COUNT: usize = 3;
+        let est_p384 = WebEidKeyProfile::EcdsaP384
+            .supported_signing_algorithms_json(PinReferenceScheme::Estonian);
+        check(
+            &est_p384.len(),
+            &ALL_SHA2_HASHES_COUNT,
+            "EstEID P-384 advertises SHA-256/384/512",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn clean_common_name_strips_estonian_and_fineid_identifiers() -> TestResult {
+        check(
+            clean_common_name("SAMPLE,JANE DOE,38001010001").as_str(),
+            "SAMPLE JANE DOE",
+            "estonian comma CN",
+        )?;
+        check(
+            clean_common_name("Smith-Jones, Anna 123456789X").as_str(),
+            "Smith-Jones, Anna",
+            "comma-containing FINEID CN",
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn nonce_bounds_are_enforced() -> TestResult {
         let short_req = json!({
             "command": "authenticate",
@@ -1257,6 +1511,10 @@ mod tests {
             &cancelled["error"]["code"].as_str(),
             &Some(ERR_USER_CANCELLED),
             "cancelled error code",
+        )?;
+        check_true(
+            app_version_uri().starts_with(APP_VERSION_PREFIX),
+            "RefineID appVersion provenance",
         )?;
         Ok(())
     }

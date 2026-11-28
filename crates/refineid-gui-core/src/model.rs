@@ -65,7 +65,21 @@ const MAX_IDENTIFIER_LEN: usize = 20;
 fn is_identifier_token(token: &str) -> bool {
     let len = token.chars().count();
     (MIN_IDENTIFIER_LEN..=MAX_IDENTIFIER_LEN).contains(&len)
-        && token.chars().any(|c| c.is_ascii_digit())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && token.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn matches_subject_identifier(peuin: Option<&str>, segment: &str) -> bool {
+    let Some(id) = peuin else {
+        return false;
+    };
+    if segment == id {
+        return true;
+    }
+    id.strip_suffix(segment)
+        .is_some_and(|prefix| prefix.ends_with('-'))
 }
 
 /// The common name without any trailing identifier.
@@ -85,8 +99,7 @@ fn holder_name(common_name: &str, peuin: Option<&str>) -> String {
             .collect();
         if segments.len() > 1
             && let Some(last) = segments.last()
-            && (peuin.is_some_and(|id| *last == id || id.ends_with(last))
-                || is_identifier_token(last))
+            && (matches_subject_identifier(peuin, last) || is_identifier_token(last))
         {
             return segments[..segments.len() - 1].join(" ");
         }
@@ -547,6 +560,11 @@ mod tests {
         assert_eq!(
             holder_name("SAMPLE,JANE DOE,38001010001", None),
             "SAMPLE JANE DOE"
+        );
+        // Comma-containing FINEID CN must drop only the trailing ID token, not the given name.
+        assert_eq!(
+            holder_name("Smith-Jones, Anna 123456789X", Some("123456789X")),
+            "Smith-Jones, Anna"
         );
     }
 

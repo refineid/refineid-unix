@@ -117,12 +117,44 @@ else
     AUTOSTART_DIR="$DESTDIR/etc/xdg/autostart"
 fi
 install -d "$POLICY_DIR" "$DESTDIR$PREFIX/libexec/refineid" "$AUTOSTART_DIR"
-INSTALLED_POLICY_DIR="${POLICY_DIR#"$DESTDIR"}"
-cat > "$POLICY_DIR/policies.json" <<EOF
+write_firefox_policy() {
+    policy_file="$1"
+    module_path="$2"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$policy_file" "$module_path" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+module = sys.argv[2]
+data = {}
+if path.exists():
+    raw = path.read_text(encoding="utf-8")
+    if raw.strip():
+        loaded = json.loads(raw)
+        if not isinstance(loaded, dict):
+            sys.exit(f"{path}: expected top-level JSON object")
+        data = loaded
+policies = data.setdefault("policies", {})
+if not isinstance(policies, dict):
+    sys.exit(f"{path}: expected 'policies' to be a JSON object")
+sec = policies.setdefault("SecurityDevices", {})
+if not isinstance(sec, dict):
+    sys.exit(f"{path}: expected 'SecurityDevices' to be a JSON object")
+sec["RefineID"] = module
+exts = policies.setdefault("ExtensionSettings", {})
+if not isinstance(exts, dict):
+    sys.exit(f"{path}: expected 'ExtensionSettings' to be a JSON object")
+exts["{e68418bc-f2b0-4459-a9ea-3e72b6751b07}"] = {
+    "installation_mode": "normal_installed",
+    "install_url": "https://addons.mozilla.org/firefox/downloads/latest/web-eid-webextension/latest.xpi",
+}
+path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+    else
+        cat > "$policy_file" <<EOF
 {
   "policies": {
     "SecurityDevices": {
-      "RefineID": "$MODULE"
+      "RefineID": "$module_path"
     },
     "ExtensionSettings": {
       "{e68418bc-f2b0-4459-a9ea-3e72b6751b07}": {
@@ -133,22 +165,18 @@ cat > "$POLICY_DIR/policies.json" <<EOF
   }
 }
 EOF
+    fi
+}
+write_firefox_policy "$POLICY_DIR/policies.json" "$MODULE"
 # Native messaging host (`eu.webeid`) for the official Web eID browser extension.
-WEBEID_WRAPPER="$DESTDIR$PREFIX/libexec/refineid/refineid-webeid"
-cat > "$WEBEID_WRAPPER" <<EOF
-#!/bin/sh
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
-exec "$PREFIX/bin/refineid-gui" --web-eid
-EOF
-chmod 755 "$WEBEID_WRAPPER"
+# Installed as a symlink so `refineid-gui` detects `argv[0] == refineid-webeid`
+# directly without spawning `/bin/sh`.
+WEBEID_LINK="$DESTDIR$PREFIX/libexec/refineid/refineid-webeid"
+ln -sf "$PREFIX/bin/refineid-gui" "$WEBEID_LINK"
 WEBEID_INSTALLED_PATH="$PREFIX/libexec/refineid/refineid-webeid"
-if [ -d "$DESTDIR$PREFIX/lib/mozilla" ] || [ -d "$DESTDIR$PREFIX/lib/firefox" ]; then
-    MOZ_NMH_DIR="$DESTDIR$PREFIX/lib/mozilla/native-messaging-hosts"
-else
-    MOZ_NMH_DIR="$DESTDIR/usr/lib/mozilla/native-messaging-hosts"
-fi
-install -d "$MOZ_NMH_DIR"
-cat > "$MOZ_NMH_DIR/eu.webeid.json" <<EOF
+write_mozilla_nmh() {
+    install -d "$1"
+    cat > "$1/eu.webeid.json" <<EOF
 {
   "name": "eu.webeid",
   "description": "RefineID Web eID native application",
@@ -157,10 +185,10 @@ cat > "$MOZ_NMH_DIR/eu.webeid.json" <<EOF
   "allowed_extensions": [ "{e68418bc-f2b0-4459-a9ea-3e72b6751b07}" ]
 }
 EOF
-if [ -d "$DESTDIR$PREFIX/etc/chromium" ] || command -v chromium >/dev/null 2>&1; then
-    CHROMIUM_NMH_DIR="$DESTDIR$PREFIX/etc/chromium/native-messaging-hosts"
-    install -d "$CHROMIUM_NMH_DIR"
-    cat > "$CHROMIUM_NMH_DIR/eu.webeid.json" <<EOF
+}
+write_chromium_nmh() {
+    install -d "$1"
+    cat > "$1/eu.webeid.json" <<EOF
 {
   "name": "eu.webeid",
   "description": "RefineID Web eID native application",
@@ -172,6 +200,18 @@ if [ -d "$DESTDIR$PREFIX/etc/chromium" ] || command -v chromium >/dev/null 2>&1;
   ]
 }
 EOF
+}
+OS_NAME="$(uname -s)"
+if [ "$OS_NAME" = "Linux" ]; then
+    write_mozilla_nmh "$DESTDIR/usr/lib/mozilla/native-messaging-hosts"
+    if [ -d "$DESTDIR/usr/lib64/mozilla" ] || [ -d /usr/lib64/mozilla ]; then
+        write_mozilla_nmh "$DESTDIR/usr/lib64/mozilla/native-messaging-hosts"
+    fi
+    write_chromium_nmh "$DESTDIR/etc/chromium/native-messaging-hosts"
+    write_chromium_nmh "$DESTDIR/etc/opt/chrome/native-messaging-hosts"
+else
+    write_mozilla_nmh "$DESTDIR$PREFIX/lib/mozilla/native-messaging-hosts"
+    write_chromium_nmh "$DESTDIR$PREFIX/etc/chromium/native-messaging-hosts"
 fi
 # OpenBSD confines both browsers with unveil(2); the module in the main
 # process reads and locks the phone pairings under the user's

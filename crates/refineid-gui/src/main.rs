@@ -64,27 +64,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut web_eid = invoked_as_webeid;
 
     let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if arg == "--web-eid" {
-            web_eid = true;
-            continue;
-        }
-        if arg == "--pair" {
-            pair = true;
-            continue;
-        }
-        if arg == "--driver" {
-            if let Some(val) = iter.next() {
-                explicit_driver = Some(val.as_str());
+    if !web_eid {
+        while let Some(arg) = iter.next() {
+            if arg == "--web-eid" {
+                web_eid = true;
+                break;
             }
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--driver=") {
-            explicit_driver = Some(val);
-            continue;
-        }
-        if !arg.starts_with('-') {
-            explicit_driver = Some(arg.as_str());
+            if arg == "--pair" {
+                pair = true;
+                continue;
+            }
+            if arg == "--driver" {
+                if let Some(val) = iter.next() {
+                    explicit_driver = Some(val.as_str());
+                }
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--driver=") {
+                explicit_driver = Some(val);
+                continue;
+            }
+            if !arg.starts_with('-') {
+                explicit_driver = Some(arg.as_str());
+            }
         }
     }
 

@@ -2113,6 +2113,7 @@ dependencies = [
  "refineid-lib-core",
  "refineid-lib-pcsc",
  "refineid-rapp-core",
+ "rustix",
  "serde_json",
  "zeroize",
 ]

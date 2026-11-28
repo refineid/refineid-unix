@@ -14,15 +14,17 @@
 
 //! Native GTK 4 Web eID (`eu.webeid`) stdio host and modal PIN prompt.
 //!
-//! Writes the version handshake on stdout, reads one Web eID command from
-//! stdin, opens a terse GTK 4 consent/PIN dialog when interaction is needed,
-//! performs the smart-card operation on a worker thread, and writes the single
-//! JSON reply to stdout. Nothing else ever writes to stdout.
+//! Structurally protects the browser native-messaging stdout channel by
+//! duplicating fd 1 onto a private `O_CLOEXEC` descriptor and redirecting
+//! fd 1 to stderr before GTK or PC/SC initialize, so no library diagnostic
+//! can ever corrupt the length-prefixed JSON framing.
 
 use std::cell::{Cell, RefCell};
+use std::fs::File;
 use std::io;
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gtk4::gdk;
@@ -34,7 +36,7 @@ use refineid_client::webeid::{
     execute_sign, handshake_message, inspect_for_command, read_native_message,
     signing_certificate_response, write_native_message,
 };
-use refineid_lib_core::auth::PinSlot;
+use refineid_lib_core::auth::{PinReferenceScheme, PinSlot};
 use refineid_lib_core::pin::PinBytes;
 use refineid_lib_pcsc::PcscBackend;
 use serde_json::{Value, json};
@@ -48,30 +50,56 @@ const DIALOG_MARGIN: i32 = 20;
 const DIALOG_SPACING: i32 = 12;
 /// Horizontal spacing between action buttons.
 const BUTTON_SPACING: i32 = 8;
-/// Minimum PIN digits accepted before enabling the primary action button.
-const MIN_PIN_DIGITS: usize = 4;
+/// Minimum PIN 1 digit count (FINEID and EstEID).
+const MIN_PIN1_DIGITS: usize = 4;
+/// Minimum EstEID Signature PIN 2 digit count.
+const MIN_ESTONIAN_PIN2_DIGITS: usize = 5;
+/// Minimum FINEID Signature PIN 2 digit count.
+const MIN_FINEID_PIN2_DIGITS: usize = 6;
 /// Maximum PIN digits accepted in the masked entry field.
 const MAX_PIN_DIGITS: usize = 12;
-/// Worker-thread reply polling interval on the GTK main loop.
+/// Minimum descriptor number used when duplicating stdout away from fd 0..2.
+const PRIVATE_STDOUT_MIN_FD: i32 = 3;
+/// Worker-thread / disconnect polling interval on the GTK main loop.
 const WORKER_POLL: Duration = Duration::from_millis(30);
+
+/// Duplicate fd 1 into a private `O_CLOEXEC` file and redirect fd 1 to stderr
+/// so stray C-library / GLib writes to stdout can never corrupt JSON frames.
+fn claim_private_stdout() -> io::Result<File> {
+    let duped = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdout(), PRIVATE_STDOUT_MIN_FD)
+        .map_err(io::Error::from)?;
+    rustix::stdio::dup2_stdout(rustix::stdio::stderr()).map_err(io::Error::from)?;
+    glib::log_writer_default_set_use_stderr(true);
+    Ok(File::from(duped))
+}
+
+const fn min_pin_digits(scheme: PinReferenceScheme, slot: PinSlot) -> usize {
+    match (scheme, slot) {
+        (_, PinSlot::Pin1) => MIN_PIN1_DIGITS,
+        (PinReferenceScheme::Estonian, PinSlot::Pin2) => MIN_ESTONIAN_PIN2_DIGITS,
+        (_, PinSlot::Pin2) => MIN_FINEID_PIN2_DIGITS,
+    }
+}
 
 /// Run the native messaging host for one browser request over stdin/stdout.
 pub fn run_web_eid() -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdout = io::stdout().lock();
-    write_native_message(&mut stdout, &handshake_message())?;
+    let mut protocol_out = claim_private_stdout()?;
+    write_native_message(&mut protocol_out, &handshake_message())?;
 
-    let mut stdin = io::stdin().lock();
-    let command = match read_native_message(&mut stdin) {
-        Ok(Some(cmd)) => cmd,
-        Ok(None) => return Ok(()),
-        Err(error) => {
-            write_native_message(&mut stdout, &error.to_json_value())?;
-            return Ok(());
+    let command = {
+        let mut stdin = io::stdin().lock();
+        match read_native_message(&mut stdin) {
+            Ok(Some(cmd)) => cmd,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                write_native_message(&mut protocol_out, &error.to_json_value())?;
+                return Ok(());
+            }
         }
     };
 
     if matches!(command, WebEidCommand::Quit) {
-        write_native_message(&mut stdout, &json!({}))?;
+        write_native_message(&mut protocol_out, &json!({}))?;
         return Ok(());
     }
 
@@ -80,13 +108,31 @@ pub fn run_web_eid() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => error.to_json_value(),
     };
 
-    write_native_message(&mut stdout, &response)?;
+    write_native_message(&mut protocol_out, &response)?;
     Ok(())
+}
+
+fn spawn_stdin_disconnect_watcher() -> mpsc::Receiver<bool> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let is_quit = matches!(
+            read_native_message(&mut stdin),
+            Ok(Some(WebEidCommand::Quit))
+        );
+        let _ = tx.send(is_quit);
+    });
+    rx
 }
 
 fn run_gtk_prompt(command: WebEidCommand, preview: WebEidCardPreview) -> Value {
     let outcome: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
+    let activated: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let worker_handle: Rc<RefCell<Option<JoinHandle<()>>>> = Rc::new(RefCell::new(None));
+
     let outcome_for_activate = Rc::clone(&outcome);
+    let activated_for_activate = Rc::clone(&activated);
+    let worker_for_activate = Rc::clone(&worker_handle);
     let command_cell = RefCell::new(Some((command, preview)));
 
     let app = gtk4::Application::builder()
@@ -95,14 +141,30 @@ fn run_gtk_prompt(command: WebEidCommand, preview: WebEidCardPreview) -> Value {
         .build();
 
     app.connect_activate(move |app| {
+        activated_for_activate.set(true);
         let Some((cmd, prev)) = command_cell.borrow_mut().take() else {
             return;
         };
-        build_prompt_window(app, cmd, prev, Rc::clone(&outcome_for_activate));
+        build_prompt_window(
+            app,
+            cmd,
+            prev,
+            Rc::clone(&outcome_for_activate),
+            Rc::clone(&worker_for_activate),
+        );
     });
 
     // Pass empty argv so GTK does not try to parse browser-supplied manifest arguments.
     let _exit = app.run_with_args::<&str>(&[]);
+
+    // Ensure any in-flight smart-card worker has finished before writing the reply.
+    if let Some(handle) = worker_handle.borrow_mut().take() {
+        let _ = handle.join();
+    }
+
+    if !activated.get() {
+        return WebEidError::fatal("Could not open Web eID prompt window").to_json_value();
+    }
 
     outcome
         .borrow_mut()
@@ -115,6 +177,7 @@ fn build_prompt_window(
     command: WebEidCommand,
     preview: WebEidCardPreview,
     outcome: Rc<RefCell<Option<Value>>>,
+    worker_handle: Rc<RefCell<Option<JoinHandle<()>>>>,
 ) {
     let (title, action_label, prompt_pin_label) = match &command {
         WebEidCommand::Authenticate { .. } => (
@@ -128,6 +191,8 @@ fn build_prompt_window(
         WebEidCommand::Sign { .. } => ("RefineID - Sign", "Sign", Some("Signature PIN 2")),
         WebEidCommand::Quit => return,
     };
+
+    let min_digits = min_pin_digits(preview.scheme, preview.pin_slot);
 
     let window = gtk4::ApplicationWindow::builder()
         .application(app)
@@ -209,16 +274,61 @@ fn build_prompt_window(
     window.set_child(Some(&root));
 
     let busy = Rc::new(Cell::new(false));
+    let app_hold: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> = Rc::new(RefCell::new(None));
 
     if let Some(entry) = &pin_entry {
         let confirm_for_change = confirm_btn.clone();
         let busy_for_change = Rc::clone(&busy);
         entry.connect_changed(move |e| {
+            let len = usize::from(e.text_length());
+            if len < min_digits || len > MAX_PIN_DIGITS {
+                confirm_for_change.set_sensitive(false);
+                return;
+            }
             let text = e.text();
-            let valid = text.len() >= MIN_PIN_DIGITS
-                && text.len() <= MAX_PIN_DIGITS
-                && text.bytes().all(|b| b.is_ascii_digit());
-            confirm_for_change.set_sensitive(!busy_for_change.get() && valid);
+            let all_digits = text.bytes().all(|b| b.is_ascii_digit());
+            confirm_for_change.set_sensitive(!busy_for_change.get() && all_digits);
+        });
+    }
+
+    // Watch for browser disconnect or `quit` while waiting for user input.
+    let disconnect_rx = spawn_stdin_disconnect_watcher();
+    {
+        let win_watch = window.clone();
+        let out_watch = Rc::clone(&outcome);
+        let busy_watch = Rc::clone(&busy);
+        let pin_watch = pin_entry.clone();
+        let mut pending_disconnect: Option<bool> = None;
+        glib::timeout_add_local(WORKER_POLL, move || {
+            if out_watch.borrow().is_some() {
+                return glib::ControlFlow::Break;
+            }
+            if pending_disconnect.is_none() {
+                match disconnect_rx.try_recv() {
+                    Ok(is_quit) => pending_disconnect = Some(is_quit),
+                    Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+                }
+            }
+            if let Some(is_quit) = pending_disconnect {
+                if busy_watch.get() {
+                    return glib::ControlFlow::Continue;
+                }
+                if let Some(e) = &pin_watch {
+                    e.set_text("");
+                }
+                let mut slot = out_watch.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(if is_quit {
+                        json!({})
+                    } else {
+                        WebEidError::user_cancelled().to_json_value()
+                    });
+                }
+                win_watch.close();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
         });
     }
 
@@ -258,7 +368,11 @@ fn build_prompt_window(
     window.add_controller(key_ctrl);
 
     let pin_clear_on_close = pin_entry.clone();
+    let busy_for_close = Rc::clone(&busy);
     window.connect_close_request(move |_| {
+        if busy_for_close.get() {
+            return glib::Propagation::Stop;
+        }
         if let Some(e) = &pin_clear_on_close {
             e.set_text("");
         }
@@ -269,9 +383,12 @@ fn build_prompt_window(
     let preview_rc = Rc::new(preview);
 
     let submit_action: Rc<dyn Fn()> = Rc::new({
+        let app_for_hold = app.clone();
         let win = window.clone();
         let out = Rc::clone(&outcome);
         let busy_flag = Rc::clone(&busy);
+        let hold_cell = Rc::clone(&app_hold);
+        let worker_cell = Rc::clone(&worker_handle);
         let cmd = Rc::clone(&command_rc);
         let prev = Rc::clone(&preview_rc);
         let entry_opt = pin_entry.clone();
@@ -291,16 +408,18 @@ fn build_prompt_window(
             let Some(entry) = &entry_opt else {
                 return;
             };
-            let raw = Zeroizing::new(entry.text().to_string());
+            let raw_bytes = Zeroizing::new(entry.text().as_bytes().to_vec());
             entry.set_text("");
-            let Ok(pin) = PinBytes::new(raw.as_bytes().to_vec()) else {
+            let Ok(pin) = PinBytes::new((*raw_bytes).clone()) else {
                 status.set_text("PIN length is invalid.");
                 status.set_visible(true);
                 return;
             };
-            drop(raw);
+            drop(raw_bytes);
 
             busy_flag.set(true);
+            win.set_deletable(false);
+            *hold_cell.borrow_mut() = Some(app_for_hold.hold());
             entry.set_sensitive(false);
             confirm.set_sensitive(false);
             cancel.set_sensitive(false);
@@ -311,7 +430,7 @@ fn build_prompt_window(
             let (tx, rx) = mpsc::channel();
             let cmd_bg = (*cmd).clone();
             let prev_bg = (*prev).clone();
-            std::thread::spawn(move || {
+            let handle = std::thread::spawn(move || {
                 let res = match cmd_bg {
                     WebEidCommand::Authenticate {
                         origin,
@@ -331,10 +450,13 @@ fn build_prompt_window(
                 };
                 let _ = tx.send(res);
             });
+            *worker_cell.borrow_mut() = Some(handle);
 
             let win_poll = win.clone();
             let out_poll = Rc::clone(&out);
             let busy_poll = Rc::clone(&busy_flag);
+            let hold_poll = Rc::clone(&hold_cell);
+            let worker_poll = Rc::clone(&worker_cell);
             let entry_poll = entry.clone();
             let confirm_poll = confirm.clone();
             let cancel_poll = cancel.clone();
@@ -342,15 +464,21 @@ fn build_prompt_window(
             let status_poll = status.clone();
             glib::timeout_add_local(WORKER_POLL, move || match rx.try_recv() {
                 Ok(result) => {
+                    if let Some(h) = worker_poll.borrow_mut().take() {
+                        let _ = h.join();
+                    }
                     spin_poll.stop();
                     spin_poll.set_visible(false);
                     busy_poll.set(false);
+                    win_poll.set_deletable(true);
                     match result {
                         Ok(WebEidExecutionOutcome::Succeeded(val)) => {
                             *out_poll.borrow_mut() = Some(val);
                             win_poll.close();
+                            let _ = hold_poll.borrow_mut().take();
                         }
                         Ok(WebEidExecutionOutcome::WrongPin { retries_left }) => {
+                            let _ = hold_poll.borrow_mut().take();
                             entry_poll.set_sensitive(true);
                             cancel_poll.set_sensitive(true);
                             confirm_poll.set_sensitive(false);
@@ -362,19 +490,25 @@ fn build_prompt_window(
                         Err(error) => {
                             *out_poll.borrow_mut() = Some(error.to_json_value());
                             win_poll.close();
+                            let _ = hold_poll.borrow_mut().take();
                         }
                     }
                     glib::ControlFlow::Break
                 }
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(h) = worker_poll.borrow_mut().take() {
+                        let _ = h.join();
+                    }
                     spin_poll.stop();
                     spin_poll.set_visible(false);
                     busy_poll.set(false);
+                    win_poll.set_deletable(true);
                     *out_poll.borrow_mut() = Some(
                         WebEidError::fatal("Card worker stopped unexpectedly").to_json_value(),
                     );
                     win_poll.close();
+                    let _ = hold_poll.borrow_mut().take();
                     glib::ControlFlow::Break
                 }
             });
@@ -398,6 +532,8 @@ fn build_prompt_window(
     if let Some(entry) = &pin_entry {
         entry.grab_focus();
     } else {
-        confirm_btn.grab_focus();
+        // Default focus to Cancel for certificate release so stray Enter/Space
+        // cannot accidentally disclose the signing certificate.
+        cancel_btn.grab_focus();
     }
 }
