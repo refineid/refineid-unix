@@ -32,9 +32,10 @@ use crate::transport::{CardTransport, TransportDispatchError};
 
 pub use refineid_pkcs15::fs::MAX_OBJECT_BYTES;
 pub use refineid_pkcs15::{
-    CertSlot, DF_ESIGN_FID, DiscoveredAuthenticationProfile, EF_AUTH_CERT_ALT_FID,
-    EF_AUTH_CERT_FID, EF_ISSUING_CA_ECC_FID, EF_ROOT_CA_FID, EF_SIGN_CERT_ALT_FID,
-    EF_SIGN_CERT_FID, EF_TOKEN_INFO_FID, ESIGN_AID, KeyReference, PKCS15_AID, Pkcs15Path,
+    CertSlot, DF_ESIGN_FID, DiscoveredAuthenticationProfile, DiscoveredQualifiedSignatureProfile,
+    EF_AUTH_CERT_ALT_FID, EF_AUTH_CERT_FID, EF_ISSUING_CA_ECC_FID, EF_ROOT_CA_FID,
+    EF_SIGN_CERT_ALT_FID, EF_SIGN_CERT_FID, EF_TOKEN_INFO_FID, ESIGN_AID, KeyReference, PKCS15_AID,
+    Pkcs15Path, QualifiedKeyReference,
 };
 
 /// Number of FINEID certificate slots probed by [`ALL_CERT_SLOTS`].
@@ -261,6 +262,65 @@ pub trait Pkcs15Ops: CardTransport {
             &mut crate::auth::CoreReads(self),
         )
         .map_err(map_core_pkcs15_error)
+    }
+
+    /// Discover the Estonian eID qualified-signature profile via `refineid-core`'s
+    /// ISO/IEC 7816-15 directory discovery (`EF.DIR` -> `EF.ODF` -> `EF.CDF` +
+    /// `EF.PrKDF` -> `EF.AOD`).
+    ///
+    /// Leaves the discovered application AID selected on success.
+    ///
+    /// # Errors
+    /// Transport failures, status errors, or malformed/ambiguous directory files.
+    #[inline]
+    fn discover_estonian_qualified_signature_profile(
+        &mut self,
+    ) -> Result<DiscoveredQualifiedSignatureProfile, Pkcs15Error<TxError<Self>>>
+    where
+        Self: Sized,
+    {
+        refineid_pkcs15::Pkcs15Ops::discover_estonian_qualified_signature_profile(
+            &mut crate::auth::CoreReads(self),
+        )
+        .map_err(map_core_pkcs15_error)
+    }
+
+    /// Read the card's qualified-signature certificate and, when resolved
+    /// through ISO/IEC 7816-15 directory discovery (Estonian eID), return the
+    /// discovered qualified-signature profile as well.
+    ///
+    /// # Errors
+    /// Propagates transport errors immediately; returns the last card/format
+    /// error if no qualified-signature certificate slot or discovered profile exists.
+    #[inline]
+    fn read_qualified_certificate_and_profile(
+        &mut self,
+    ) -> Result<
+        (
+            crate::cert_state::CertDer,
+            Option<DiscoveredQualifiedSignatureProfile>,
+        ),
+        Pkcs15Error<TxError<Self>>,
+    >
+    where
+        Self: Sized,
+    {
+        match self.read_certificate(CertSlot::Signature) {
+            Ok(cert) => return Ok((cert, None)),
+            Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
+            Err(_) => {}
+        }
+        match self.discover_estonian_qualified_signature_profile() {
+            Ok(profile) => {
+                let cert = self.read_certificate_at(profile.sign_cert_path())?;
+                self.select_core_application(profile.application_aid())?;
+                return Ok((cert, Some(profile)));
+            }
+            Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
+            Err(_) => {}
+        }
+        self.read_certificate(CertSlot::SignatureAlt)
+            .map(|cert| (cert, None))
     }
 
     /// Select the PKCS#15 application identified by a discovered `refineid-apdu` AID.

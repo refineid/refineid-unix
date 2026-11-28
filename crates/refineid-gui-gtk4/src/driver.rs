@@ -1,15 +1,16 @@
 // Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
 
-//! GTK 4 presentation driver for RefineID: one window, laid out as the
-//! Mac app's (`doc/gui-architecture.md`).
+//! GTK 4 presentation driver for RefineID: one window, styled closely after
+//! the macOS app (`doc/gui-architecture.md`).
 //!
-//! From the top: the identity line, then the document drop area with the
-//! signing controls and the outcome of the last action. A contactless
-//! card asking for its access number, a card waiting to be taken into
-//! use, and the pairing prompt replace that content. The header bar holds
-//! the remote-use switch; the button that opens the PIN codes window
-//! while a card is in a reader here sits at the right end of the identity
-//! line, beside the holder's name.
+//! From the top: the rounded bordered status/identity box with the matching
+//! rounded PIN Codes button box 4 px to its right while a local card is
+//! present; then either the orange initial-PIN-2 notice box (EstEID 2025),
+//! or the rounded document drop/pile box with the PDF/ASiC-E format picker
+//! (shown only when all queued files are PDFs) and centered prominent
+//! `Sign…` action bar that opens a modal PIN 2 prompt for local cards.
+//! A contactless card asking for its CAN, a card awaiting activation, and
+//! the pairing prompt replace that content.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -21,7 +22,8 @@ use refineid_gui_core::driver::UiDriver;
 use refineid_gui_core::error::GuiCoreError;
 use refineid_gui_core::model::{CanRequest, SignFormat, UiState, UserIntent};
 use refineid_gui_core::window::{
-    self, IdentityLine, PinTask, Recovery, WindowContent, activation_complete, digits_only,
+    self, IdentityLine, PinCodesButtonTone, PinTask, Recovery, WindowContent, activation_complete,
+    digits_only,
 };
 use refineid_lib_core::can::{CAN_DIGITS, Can};
 use refineid_lib_core::pin::PinBytes;
@@ -34,16 +36,32 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 
-/// The window's natural width, as the Mac window's.
+/// The window's natural width, matching the macOS window.
 const WINDOW_WIDTH: i32 = 560;
-/// The space around and between the window's sections.
-const SPACING: i32 = 14;
-/// The margin around the window's content.
-const PADDING: i32 = 24;
-/// The drop area's least height.
+/// The vertical spacing between ready-section panels (`readySpacing` on macOS).
+const SPACING: i32 = 10;
+/// The outer margin around the window's content (`formInset` on macOS).
+const PADDING: i32 = 20;
+/// The gap between the identity box and the PIN Codes button box.
+const IDENTITY_KEY_GAP: i32 = 4;
+/// Minimum height of the top status row and PIN Codes button box.
+const STATUS_ROW_HEIGHT: i32 = 45;
+/// Minimum height of the empty drop area and initial-PIN-2 notice box.
 const DROP_HEIGHT: i32 = 96;
-/// The pile's height before it scrolls.
+/// Maximum height of the scrollable document pile.
 const PILE_HEIGHT: i32 = 132;
+/// Width of the modal PIN 2 prompt input field.
+const PIN_PROMPT_WIDTH: i32 = 240;
+/// Size of the empty drop area document icon.
+const DROP_ICON_SIZE: i32 = 32;
+/// Tight vertical/horizontal spacing inside drop invitation and footers.
+const INVITATION_SPACING: i32 = 6;
+/// Compact inset/spacing for pile rows and action bar.
+const COMPACT_GAP: i32 = 4;
+/// Horizontal spacing between file icon, name, and remove button in a pile row.
+const PILE_ROW_SPACING: i32 = 8;
+/// Width in characters for aligned PIN form labels.
+const FORM_LABEL_CHARS: i32 = 24;
 /// One code box's width and height.
 const CODE_BOX_WIDTH: i32 = 40;
 const CODE_BOX_HEIGHT: i32 = 48;
@@ -51,22 +69,29 @@ const CODE_BOX_HEIGHT: i32 = 48;
 const CODE_GROUP_GAP: i32 = 12;
 /// How often the driver takes the controller's state snapshots.
 const STATE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
-/// The icons of the header bar and the drop area.
+/// The icons of the window, drop area, pile, and attempts row.
 const PHONE_ICON: &str = "phone-symbolic";
 const PIN_CODES_ICON: &str = "dialog-password-symbolic";
 const DROP_ICON: &str = "document-open-symbolic";
+const FILE_ICON: &str = "text-x-generic-symbolic";
 const REMOVE_ICON: &str = "window-close-symbolic";
 const BELOW_FLOOR_ICON: &str = "dialog-error-symbolic";
 
-/// The styles GTK's own theme lacks: the code boxes and the drop area's
-/// highlight while a drag is over it.
+/// Styles matching macOS rounded bordered panels, status boxes, orange notices,
+/// and drag-target highlights.
 const CSS: &str = "
 .code-box { border: 1px solid alpha(currentColor, 0.3); border-radius: 8px; }
 .code-box.active { border: 2px solid @accent_color; }
 .code-box.refused { border: 2px solid @error_color; }
 .code-char { font-family: monospace; font-size: 20px; font-weight: bold; }
-.drop-area { border: 1px solid alpha(currentColor, 0.15); border-radius: 10px; padding: 12px; }
+.panel-box { border: 1px solid alpha(currentColor, 0.25); border-radius: 10px; padding: 10px; }
+.status-box { border: 1px solid alpha(currentColor, 0.25); border-radius: 10px; padding: 6px 10px; min-height: 31px; }
+.pin-codes-box { border: 1px solid alpha(currentColor, 0.25); border-radius: 10px; padding: 0 12px; min-height: 43px; }
+.drop-area { border: 1px solid alpha(currentColor, 0.25); border-radius: 10px; padding: 10px; }
 .drop-area.targeted { border: 2px solid @accent_color; }
+.pin2-notice { border: 1px solid alpha(currentColor, 0.25); border-radius: 10px; padding: 10px; }
+.notice-orange { color: #e07b00; }
+.link-button { color: @accent_color; }
 ";
 
 /// Keeps the code characters of `typed`, up to the code's length.
@@ -110,7 +135,7 @@ fn text_label(text: &str) -> gtk4::Label {
         .build()
 }
 
-/// A vertical box with the window's spacing.
+/// A vertical box with the window's ready-section spacing.
 fn column() -> gtk4::Box {
     gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
@@ -143,7 +168,7 @@ fn form_row(label: &gtk4::Label, field: &impl IsA<gtk4::Widget>) -> gtk4::Box {
         .orientation(gtk4::Orientation::Horizontal)
         .spacing(SPACING)
         .build();
-    label.set_width_chars(25);
+    label.set_width_chars(FORM_LABEL_CHARS);
     label.set_wrap(false);
     row.append(label);
     row.append(field);
@@ -317,6 +342,15 @@ struct ActivationWidgets {
     limits: [DigitLimit; 5],
 }
 
+/// Modal PIN 2 prompt shown when signing with a local card (matching macOS
+/// `StatusView+PinPrompt.swift`).
+struct Pin2PromptWidgets {
+    window: gtk4::Window,
+    entry: gtk4::PasswordEntry,
+    sign_button: gtk4::Button,
+    cancel_button: gtk4::Button,
+}
+
 /// The PIN codes window.
 struct PinCodesWidgets {
     window: gtk4::Window,
@@ -341,8 +375,13 @@ struct Ui {
     controller: Arc<RefineIdController>,
     window: gtk4::Window,
     remote_switch: gtk4::ToggleButton,
-    pin_codes_button: gtk4::Button,
+    status_row: gtk4::Box,
+    status_box: gtk4::Box,
+    status_spinner: gtk4::Spinner,
     identity: gtk4::Label,
+    status_ok: gtk4::Button,
+    pin_codes_button: gtk4::Button,
+    pin2_notice: gtk4::Box,
     prompt: gtk4::Box,
     pairing_boxes: CodeBoxes,
     pairing_spinner: gtk4::Spinner,
@@ -354,16 +393,14 @@ struct Ui {
     invitation: gtk4::Box,
     pile: gtk4::ScrolledWindow,
     pile_list: gtk4::ListBox,
+    pile_divider: gtk4::Separator,
     pile_footer: gtk4::Box,
-    signing: gtk4::Box,
-    separately: gtk4::ToggleButton,
-    package: gtk4::ToggleButton,
-    pin2_row: gtk4::Box,
-    pin2: gtk4::PasswordEntry,
-    sign_spinner: gtk4::Spinner,
+    format_row: gtk4::Box,
+    format_pdf: gtk4::ToggleButton,
+    format_asice: gtk4::ToggleButton,
+    action_bar: gtk4::Box,
     sign: gtk4::Button,
-    result: gtk4::Label,
-    error: gtk4::Label,
+    pin2_prompt: Pin2PromptWidgets,
     pin_codes: PinCodesWidgets,
     last: RefCell<UiState>,
     shown_pile: RefCell<Vec<PathBuf>>,
@@ -464,6 +501,7 @@ impl Ui {
         let window = gtk4::Window::builder()
             .title("RefineID")
             .default_width(WINDOW_WIDTH)
+            .resizable(true)
             .build();
 
         let header = gtk4::HeaderBar::new();
@@ -472,12 +510,6 @@ impl Ui {
             .tooltip_text(window::REMOTE_ACCESS)
             .build();
         name(&remote_switch, window::REMOTE_ACCESS);
-        let pin_codes_button = gtk4::Button::builder()
-            .icon_name(PIN_CODES_ICON)
-            .tooltip_text(window::PIN_CODES)
-            .visible(false)
-            .build();
-        name(&pin_codes_button, window::PIN_CODES);
         header.pack_end(&remote_switch);
         window.set_titlebar(Some(&header));
 
@@ -487,20 +519,72 @@ impl Ui {
         root.set_margin_start(PADDING);
         root.set_margin_end(PADDING);
 
-        // The identity line: the holder's name at the left, and at the
-        // right end of the same line the PIN codes button, which opens
-        // the PIN management window while a card is present.
+        // Top status row matching macOS `StatusView+Identity.swift`:
+        // rounded bordered status/identity box on the left, 4 px gap,
+        // matching rounded bordered PIN Codes icon button box on the right.
+        let status_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(IDENTITY_KEY_GAP)
+            .build();
+        let status_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(SPACING)
+            .hexpand(true)
+            .valign(gtk4::Align::Fill)
+            .height_request(STATUS_ROW_HEIGHT)
+            .build();
+        status_box.add_css_class("status-box");
+        let status_spinner = gtk4::Spinner::new();
+        status_spinner.set_visible(false);
+        status_spinner.set_valign(gtk4::Align::Center);
+        name(&status_spinner, window::SIGNING_DOCUMENT);
         let identity = text_label("");
         identity.set_selectable(true);
         identity.set_hexpand(true);
         identity.set_halign(gtk4::Align::Start);
-        let identity_row = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Horizontal)
-            .spacing(SPACING)
+        identity.set_valign(gtk4::Align::Center);
+        let status_ok = gtk4::Button::with_label(window::OK);
+        status_ok.set_valign(gtk4::Align::Center);
+        status_ok.set_visible(false);
+        status_box.append(&status_spinner);
+        status_box.append(&identity);
+        status_box.append(&status_ok);
+
+        let pin_codes_button = gtk4::Button::builder()
+            .icon_name(PIN_CODES_ICON)
+            .tooltip_text(window::PIN_CODES)
+            .valign(gtk4::Align::Fill)
+            .height_request(STATUS_ROW_HEIGHT)
+            .visible(false)
             .build();
-        identity_row.append(&identity);
-        identity_row.append(&pin_codes_button);
-        root.append(&identity_row);
+        pin_codes_button.add_css_class("flat");
+        pin_codes_button.add_css_class("pin-codes-box");
+        name(&pin_codes_button, window::PIN_CODES);
+
+        status_row.append(&status_box);
+        status_row.append(&pin_codes_button);
+        root.append(&status_row);
+
+        // EstEID 2025 initial PIN 2 notice box (matches macOS `pin2ChangeNotice`).
+        let pin2_notice = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .valign(gtk4::Align::Center)
+            .hexpand(true)
+            .height_request(DROP_HEIGHT)
+            .visible(false)
+            .build();
+        pin2_notice.add_css_class("pin2-notice");
+        let pin2_notice_label = gtk4::Label::builder()
+            .label(window::CHANGE_PIN2_BEFORE_SIGNING)
+            .justify(gtk4::Justification::Center)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .vexpand(true)
+            .wrap(true)
+            .build();
+        pin2_notice_label.add_css_class("notice-orange");
+        pin2_notice.append(&pin2_notice_label);
+        root.append(&pin2_notice);
 
         // The pairing prompt.
         let prompt = column();
@@ -547,7 +631,7 @@ impl Ui {
         let activation = build_activation(controller);
         root.append(&activation.container);
 
-        // The drop area, the signing controls and the outcome.
+        // The drop area, optional PDF/ASiC-E format picker, and centered Sign… bar.
         let documents = column();
         let drop_area = column();
         drop_area.add_css_class("drop-area");
@@ -555,12 +639,12 @@ impl Ui {
         name(&drop_area, window::DOCUMENTS_TO_SIGN);
         let invitation = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
-            .spacing(6)
+            .spacing(INVITATION_SPACING)
             .valign(gtk4::Align::Center)
             .vexpand(true)
             .build();
         let drop_icon = gtk4::Image::from_icon_name(DROP_ICON);
-        drop_icon.set_pixel_size(32);
+        drop_icon.set_pixel_size(DROP_ICON_SIZE);
         drop_icon.add_css_class("dim-label");
         invitation.append(&drop_icon);
         let invitation_text = gtk4::Label::new(Some(window::DROP_INVITATION));
@@ -568,6 +652,7 @@ impl Ui {
         invitation.append(&invitation_text);
         let choose = gtk4::Button::with_label(window::CHOOSE);
         choose.add_css_class("flat");
+        choose.add_css_class("link-button");
         choose.set_halign(gtk4::Align::Center);
         invitation.append(&choose);
         drop_area.append(&invitation);
@@ -583,66 +668,72 @@ impl Ui {
             .child(&pile_list)
             .build();
         drop_area.append(&pile);
+        let pile_divider = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+        drop_area.append(&pile_divider);
         let pile_footer = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
+            .spacing(COMPACT_GAP)
             .halign(gtk4::Align::End)
             .build();
         let add = gtk4::Button::with_label(window::ADD);
         add.add_css_class("flat");
+        add.add_css_class("link-button");
         let clear = gtk4::Button::with_label(window::CLEAR);
         clear.add_css_class("flat");
+        clear.add_css_class("link-button");
         pile_footer.append(&add);
         pile_footer.append(&clear);
         drop_area.append(&pile_footer);
         documents.append(&drop_area);
 
-        let signing = column();
-        let method = gtk4::Box::builder()
+        // Format selector (PDF | ASiC-E), visible only when all queued files are PDFs.
+        let format_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .halign(gtk4::Align::Start)
+            .visible(false)
+            .build();
+        let format_linked = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
             .build();
-        method.add_css_class("linked");
-        let separately = gtk4::ToggleButton::with_label(window::SEPARATELY);
-        let package = gtk4::ToggleButton::with_label(window::AS_A_PACKAGE);
-        package.set_group(Some(&separately));
-        method.append(&separately);
-        method.append(&package);
-        name(&method, window::SIGNING_METHOD);
-        signing.append(&form_row(&text_label(window::SIGNING_METHOD), &method));
-        let pin2 = pin_field(window::PIN_2, &digit_limit(PinBytes::MAX_LENGTH));
-        let pin2_row = form_row(&text_label(window::PIN_2), &pin2);
-        signing.append(&pin2_row);
-        let action = gtk4::Box::builder()
+        format_linked.add_css_class("linked");
+        let format_pdf = gtk4::ToggleButton::with_label(window::FORMAT_PDF);
+        let format_asice = gtk4::ToggleButton::with_label(window::FORMAT_ASICE);
+        format_asice.set_group(Some(&format_pdf));
+        format_linked.append(&format_pdf);
+        format_linked.append(&format_asice);
+        name(&format_linked, window::SIGNING_METHOD);
+        format_row.append(&format_linked);
+        documents.append(&format_row);
+
+        // Centered action bar with prominent `Sign…` button (matches macOS `StatusActionBar`).
+        let action_bar = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
             .spacing(SPACING)
-            .halign(gtk4::Align::End)
+            .halign(gtk4::Align::Center)
+            .margin_top(COMPACT_GAP)
+            .visible(false)
             .build();
-        let sign_spinner = gtk4::Spinner::new();
-        name(&sign_spinner, window::SIGNING_DOCUMENT);
         let sign = gtk4::Button::with_label(window::SIGN);
         sign.add_css_class("suggested-action");
-        action.append(&sign_spinner);
-        action.append(&sign);
-        signing.append(&action);
-        documents.append(&signing);
+        action_bar.append(&sign);
+        documents.append(&action_bar);
         root.append(&documents);
 
-        let result = text_label("");
-        result.set_selectable(true);
-        root.append(&result);
-        let error = text_label("");
-        error.add_css_class("error");
-        error.set_selectable(true);
-        root.append(&error);
-
         window.set_child(Some(&root));
+        let pin2_prompt = build_pin2_prompt(&window);
         let pin_codes = build_pin_codes(&window);
 
         let ui = Rc::new(Self {
             controller: Arc::clone(controller),
             window,
             remote_switch,
-            pin_codes_button,
+            status_row,
+            status_box,
+            status_spinner,
             identity,
+            status_ok,
+            pin_codes_button,
+            pin2_notice,
             prompt,
             pairing_boxes,
             pairing_spinner,
@@ -654,16 +745,14 @@ impl Ui {
             invitation,
             pile,
             pile_list,
+            pile_divider,
             pile_footer,
-            signing,
-            separately,
-            package,
-            pin2_row,
-            pin2,
-            sign_spinner,
+            format_row,
+            format_pdf,
+            format_asice,
+            action_bar,
             sign,
-            result,
-            error,
+            pin2_prompt,
             pin_codes,
             last: RefCell::new(UiState::default()),
             shown_pile: RefCell::new(Vec::new()),
@@ -688,6 +777,9 @@ impl Ui {
         let ui = Rc::clone(self);
         self.pin_codes_button
             .connect_clicked(move |_| ui.pin_codes.window.present());
+        let controller = Arc::clone(&self.controller);
+        self.status_ok
+            .connect_clicked(move |_| controller.handle_intent(UserIntent::AcknowledgeStatus));
 
         for button in [choose, add] {
             let ui = Rc::clone(self);
@@ -725,8 +817,8 @@ impl Ui {
         self.drop_area.add_controller(drop);
 
         for (button, format) in [
-            (&self.separately, SignFormat::Pades),
-            (&self.package, SignFormat::AsicE),
+            (&self.format_pdf, SignFormat::Pades),
+            (&self.format_asice, SignFormat::AsicE),
         ] {
             let ui = Rc::clone(self);
             button.connect_toggled(move |button| {
@@ -738,11 +830,32 @@ impl Ui {
         }
 
         let ui = Rc::clone(self);
-        self.pin2.connect_changed(move |_| ui.update_sign_button());
+        self.sign.connect_clicked(move |_| ui.on_sign_clicked());
+
+        // Modal PIN 2 prompt wiring.
         let ui = Rc::clone(self);
-        self.pin2.connect_activate(move |_| ui.sign());
+        self.pin2_prompt.entry.connect_changed(move |entry| {
+            ui.pin2_prompt
+                .sign_button
+                .set_sensitive(window::pin2_entry_complete(&entry.text()));
+        });
         let ui = Rc::clone(self);
-        self.sign.connect_clicked(move |_| ui.sign());
+        self.pin2_prompt
+            .entry
+            .connect_activate(move |_| ui.submit_pin2_prompt());
+        let ui = Rc::clone(self);
+        self.pin2_prompt
+            .sign_button
+            .connect_clicked(move |_| ui.submit_pin2_prompt());
+        let ui = Rc::clone(self);
+        self.pin2_prompt
+            .cancel_button
+            .connect_clicked(move |_| ui.close_pin2_prompt());
+        let ui = Rc::clone(self);
+        self.pin2_prompt.window.connect_close_request(move |_| {
+            ui.close_pin2_prompt();
+            glib::Propagation::Stop
+        });
 
         let ui = Rc::clone(self);
         self.pin_codes.window.connect_close_request(move |window| {
@@ -791,26 +904,39 @@ impl Ui {
         );
     }
 
-    fn sign(&self) {
+    /// Starts phone signing directly or opens the modal PIN 2 prompt for a local card.
+    fn on_sign_clicked(&self) {
         let state = self.last.borrow().clone();
-        let typed = self.pin2.text();
-        if !window::can_sign(&state, &typed) {
+        if !window::can_sign(&state) {
             return;
         }
-        self.pin2.set_text("");
         if state.phone_signs() {
-            // PIN 2 for the phone's card is typed on the phone.
             self.controller
                 .handle_intent(UserIntent::SignDocuments { pin2: None });
-        } else if let Some(pin2) = to_pin_bytes(&typed) {
+            return;
+        }
+        self.pin2_prompt.entry.set_text("");
+        self.pin2_prompt.sign_button.set_sensitive(false);
+        self.pin2_prompt.window.present();
+        self.pin2_prompt.entry.grab_focus();
+    }
+
+    fn submit_pin2_prompt(&self) {
+        let typed = self.pin2_prompt.entry.text().to_string();
+        if !window::pin2_entry_complete(&typed) {
+            return;
+        }
+        self.close_pin2_prompt();
+        if let Some(pin2) = to_pin_bytes(&typed) {
             self.controller
                 .handle_intent(UserIntent::SignDocuments { pin2: Some(pin2) });
         }
     }
 
-    fn update_sign_button(&self) {
-        let ready = window::can_sign(&self.last.borrow(), &self.pin2.text());
-        self.sign.set_sensitive(ready);
+    fn close_pin2_prompt(&self) {
+        self.pin2_prompt.entry.set_text("");
+        self.pin2_prompt.sign_button.set_sensitive(false);
+        self.pin2_prompt.window.set_visible(false);
     }
 
     fn pin_entries(&self) -> [String; 3] {
@@ -891,10 +1017,15 @@ impl Ui {
         let line = IdentityLine::derive(state);
         let content = WindowContent::derive(state);
         let entered = self.content.replace(Some(content)) != Some(content);
+        let pile = !state.pdf_documents.is_empty();
+        let signing_in_flight = state.busy && pile;
 
-        // The header bar's switch and the identity line's button.
+        if !window::can_sign(state) {
+            self.close_pin2_prompt();
+        }
+
+        // The header bar's remote switch and the status row's PIN Codes button.
         let opens_pin_codes = window::toolbar_opens_pin_codes(state);
-        self.pin_codes_button.set_visible(opens_pin_codes);
         self.remote_switch
             .set_visible(window::toolbar_switches_remote_use(state));
         self.remote_switch.set_active(state.remote_use);
@@ -907,24 +1038,57 @@ impl Ui {
                 },
             )]);
 
-        // The identity line, absent while a form replaces it.
+        // Top status box: shows active signing progress, error + OK,
+        // saved outcome, or the cardholder / reader identity line.
         let replaced = matches!(
             content,
             WindowContent::CardAccessNumber(_) | WindowContent::Activation
         );
-        let text = line.text();
-        self.identity.set_label(&text);
-        self.identity.set_visible(!replaced && !text.is_empty());
-        if line.is_holder() || line.is_warning() {
-            self.identity.remove_css_class("dim-label");
+        let has_error = !state.status_message.is_empty();
+        let sign_result = state.sign_result.clone().unwrap_or_default();
+        let has_result = !sign_result.is_empty();
+        let show_status_message = signing_in_flight || has_error || has_result;
+        let identity_text = line.text();
+        let show_status_row = !replaced && (show_status_message || !identity_text.is_empty());
+        self.status_row.set_visible(show_status_row);
+        self.status_box.set_visible(show_status_row);
+        self.pin_codes_button
+            .set_visible(opens_pin_codes && !show_status_message);
+
+        self.identity.remove_css_class("dim-label");
+        self.identity.remove_css_class("error");
+        self.identity.remove_css_class("notice-orange");
+        if signing_in_flight {
+            self.status_spinner.set_visible(true);
+            self.status_spinner.set_spinning(true);
+            self.identity.set_label(window::SIGNING_DOCUMENT);
+            self.status_ok.set_visible(false);
+        } else if has_error {
+            self.status_spinner.set_visible(false);
+            self.status_spinner.set_spinning(false);
+            self.identity.set_label(&state.status_message);
+            self.identity.add_css_class("error");
+            self.status_ok.set_visible(true);
+        } else if has_result {
+            self.status_spinner.set_visible(false);
+            self.status_spinner.set_spinning(false);
+            self.identity.set_label(&sign_result);
+            self.status_ok.set_visible(true);
         } else {
-            self.identity.add_css_class("dim-label");
+            self.status_spinner.set_visible(false);
+            self.status_spinner.set_spinning(false);
+            self.identity.set_label(&identity_text);
+            self.status_ok.set_visible(false);
+            if line.is_warning() {
+                self.identity.add_css_class("notice-orange");
+            } else if !line.is_holder() {
+                self.identity.add_css_class("dim-label");
+            }
         }
-        if line.is_warning() {
-            self.identity.add_css_class("warning");
-        } else {
-            self.identity.remove_css_class("warning");
-        }
+
+        // EstEID 2025 initial PIN 2 notice box (replaces drop area).
+        self.pin2_notice
+            .set_visible(content == WindowContent::Pin2ChangeRequired && !show_status_message);
 
         // The pairing prompt.
         self.prompt
@@ -977,32 +1141,18 @@ impl Ui {
             self.activation.code.grab_focus();
         }
 
-        // The documents.
+        // The documents section.
         self.documents
             .set_visible(content == WindowContent::Documents);
         self.apply_pile(state);
-        let pile = !state.pdf_documents.is_empty();
-        self.signing.set_visible(pile);
-        let every_one_a_pdf = SignFormat::shared(&state.pdf_documents) == SignFormat::Pades;
-        self.separately.set_sensitive(every_one_a_pdf);
-        self.package.set_sensitive(every_one_a_pdf);
+        let every_one_a_pdf = pile && SignFormat::shared(&state.pdf_documents) == SignFormat::Pades;
+        self.format_row.set_visible(every_one_a_pdf);
         match state.sign_format {
-            SignFormat::Pades => self.separately.set_active(true),
-            SignFormat::AsicE => self.package.set_active(true),
+            SignFormat::Pades => self.format_pdf.set_active(true),
+            SignFormat::AsicE => self.format_asice.set_active(true),
         }
-        self.pin2_row.set_visible(window::asks_pin2_here(state));
-        let signing = state.busy && pile;
-        self.sign_spinner.set_visible(signing);
-        self.sign_spinner.set_spinning(signing);
-        self.update_sign_button();
-
-        // The outcome of the last action.
-        let result = state.sign_result.clone().unwrap_or_default();
-        self.result.set_label(&result);
-        self.result
-            .set_visible(!result.is_empty() && matches!(content, WindowContent::Documents));
-        self.error.set_label(&state.status_message);
-        self.error.set_visible(!state.status_message.is_empty());
+        self.action_bar.set_visible(pile);
+        self.sign.set_sensitive(window::can_sign(state));
 
         self.apply_pin_codes(state, opens_pin_codes);
         self.applying.set(false);
@@ -1013,6 +1163,7 @@ impl Ui {
         let pile = !state.pdf_documents.is_empty();
         self.invitation.set_visible(!pile);
         self.pile.set_visible(pile);
+        self.pile_divider.set_visible(pile);
         self.pile_footer.set_visible(pile);
         if *self.shown_pile.borrow() == state.pdf_documents {
             return;
@@ -1028,10 +1179,12 @@ impl Ui {
             );
             let row = gtk4::Box::builder()
                 .orientation(gtk4::Orientation::Horizontal)
-                .spacing(8)
-                .margin_top(4)
-                .margin_bottom(4)
+                .spacing(PILE_ROW_SPACING)
+                .margin_top(COMPACT_GAP)
+                .margin_bottom(COMPACT_GAP)
                 .build();
+            let file_icon = gtk4::Image::from_icon_name(FILE_ICON);
+            file_icon.add_css_class("dim-label");
             let label = gtk4::Label::builder()
                 .label(&file_name)
                 .halign(gtk4::Align::Start)
@@ -1050,6 +1203,7 @@ impl Ui {
             remove.connect_clicked(move |_| {
                 controller.handle_intent(UserIntent::RemoveDocument(path.clone()));
             });
+            row.append(&file_icon);
             row.append(&label);
             row.append(&remove);
             self.pile_list.append(&row);
@@ -1057,8 +1211,8 @@ impl Ui {
     }
 
     /// Updates the PIN codes window, opens it by itself once per card
-    /// when a code is below the retry floor, and closes it when the card
-    /// leaves.
+    /// when a code is below the retry floor or EstEID 2025 initial PIN 2
+    /// must be changed, and closes it when the card leaves.
     fn apply_pin_codes(&self, state: &UiState, card_here: bool) {
         let pin = &self.pin_codes;
         if !card_here {
@@ -1067,17 +1221,23 @@ impl Ui {
             return;
         }
         let recovery = Recovery::derive(state);
-        if recovery.is_some() {
-            self.pin_codes_button.add_css_class("error");
-            self.pin_codes_button
-                .update_property(&[gtk4::accessible::Property::Description(
-                    window::PIN_NEEDS_RESET,
-                )]);
-        } else {
-            self.pin_codes_button.remove_css_class("error");
-            self.pin_codes_button
-                .update_property(&[gtk4::accessible::Property::Description("")]);
+        self.pin_codes_button.remove_css_class("error");
+        self.pin_codes_button.remove_css_class("notice-orange");
+        match window::pin_codes_button_tone(state) {
+            PinCodesButtonTone::Critical => self.pin_codes_button.add_css_class("error"),
+            PinCodesButtonTone::Warning => self.pin_codes_button.add_css_class("notice-orange"),
+            PinCodesButtonTone::Normal => {}
         }
+        let desc = window::pin_codes_button_description(state);
+        self.pin_codes_button
+            .set_tooltip_text(Some(if desc.is_empty() {
+                window::PIN_CODES
+            } else {
+                desc
+            }));
+        self.pin_codes_button
+            .update_property(&[gtk4::accessible::Property::Description(desc)]);
+
         let sentences = recovery.map(Recovery::sentences);
         for (index, label) in pin.recovery.iter().enumerate() {
             let text = sentences.map(|pair| pair[index]).unwrap_or_default();
@@ -1096,12 +1256,15 @@ impl Ui {
         }
         pin.tasks.set_visible(!tasks.is_empty());
         pin.form.set_visible(!tasks.is_empty());
-        if !tasks.contains(&pin.task.get()) {
-            let initial = Recovery::initial_task(recovery);
-            if let Some((_, button)) = pin.task_buttons.iter().find(|(task, _)| *task == initial) {
+        let preferred = Recovery::initial_task(recovery, state.pin2_requires_change_before_signing);
+        let auto_opening =
+            window::opens_pin_codes_automatically(state) && !self.opened_for_card.get();
+        if !tasks.contains(&pin.task.get()) || auto_opening {
+            if let Some((_, button)) = pin.task_buttons.iter().find(|(task, _)| *task == preferred)
+            {
                 button.set_active(true);
             }
-            self.show_pin_task(initial);
+            self.show_pin_task(preferred);
         }
         self.limit_pin_fields();
         self.update_pin_action();
@@ -1120,6 +1283,8 @@ impl Ui {
             if entry.below_floor {
                 item.add_css_class("error");
                 item.append(&gtk4::Image::from_icon_name(BELOW_FLOOR_ICON));
+            } else {
+                item.add_css_class("notice-orange");
             }
             pin.attempts_entries.append(&item);
         }
@@ -1127,9 +1292,53 @@ impl Ui {
         pin.error.set_label(&state.status_message);
         pin.error.set_visible(!state.status_message.is_empty());
 
-        if recovery.is_some() && !self.opened_for_card.replace(true) {
+        if auto_opening {
+            self.opened_for_card.set(true);
             pin.window.present();
         }
+    }
+}
+
+fn build_pin2_prompt(parent: &gtk4::Window) -> Pin2PromptWidgets {
+    let window = gtk4::Window::builder()
+        .title(window::ENTER_PIN2_PROMPT)
+        .transient_for(parent)
+        .modal(true)
+        .resizable(false)
+        .build();
+    let root = column();
+    root.set_margin_top(PADDING);
+    root.set_margin_bottom(PADDING);
+    root.set_margin_start(PADDING);
+    root.set_margin_end(PADDING);
+
+    let heading = text_label(window::ENTER_PIN2_PROMPT);
+    heading.add_css_class("heading");
+    root.append(&heading);
+
+    let entry = pin_field(window::PIN_2, &digit_limit(PinBytes::MAX_LENGTH));
+    entry.set_width_request(PIN_PROMPT_WIDTH);
+    root.append(&entry);
+
+    let buttons = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(SPACING)
+        .halign(gtk4::Align::End)
+        .build();
+    let cancel_button = gtk4::Button::with_label(window::CANCEL);
+    let sign_button = gtk4::Button::with_label(window::SIGN_CONFIRM);
+    sign_button.add_css_class("suggested-action");
+    sign_button.set_sensitive(false);
+    buttons.append(&cancel_button);
+    buttons.append(&sign_button);
+    root.append(&buttons);
+
+    window.set_child(Some(&root));
+    Pin2PromptWidgets {
+        window,
+        entry,
+        sign_button,
+        cancel_button,
     }
 }
 
@@ -1345,6 +1554,7 @@ mod tests {
         ui.apply(&state);
         assert_eq!(ui.identity.label(), window::CONNECT_READER);
         assert!(!ui.documents.get_visible());
+        assert!(!ui.pin2_notice.get_visible());
         assert!(!ui.prompt.get_visible());
         assert!(ui.remote_switch.get_visible());
         assert!(!ui.remote_switch.is_active());
@@ -1357,15 +1567,29 @@ mod tests {
         state.pdf_documents = vec![PathBuf::from("/documents/report.pdf")];
         ui.apply(&state);
         assert!(ui.documents.get_visible());
-        assert!(ui.signing.get_visible());
+        assert!(ui.format_row.get_visible());
+        assert!(ui.action_bar.get_visible());
         assert!(!ui.prompt.get_visible());
         assert!(!ui.sign.is_sensitive());
+
+        state
+            .pdf_documents
+            .push(PathBuf::from("/documents/notes.txt"));
+        ui.apply(&state);
+        assert!(!ui.format_row.get_visible());
+
+        state.selected_card_is_local = true;
+        state.pin2_requires_change_before_signing = true;
+        state.pdf_documents.clear();
+        ui.apply(&state);
+        assert!(ui.pin2_notice.get_visible());
+        assert!(!ui.documents.get_visible());
 
         state.can_request = Some(CanRequest::Needed);
         ui.apply(&state);
         assert!(ui.can.get_visible());
         assert!(!ui.documents.get_visible());
-        assert!(!ui.identity.get_visible());
+        assert!(!ui.status_row.get_visible());
 
         ui.pairing_boxes.entry.set_text("7kx4");
         assert_eq!(ui.pairing_boxes.labels[1].label(), "K");

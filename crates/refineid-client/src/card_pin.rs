@@ -327,25 +327,14 @@ fn auth_to_card_pin(e: AuthError<impl fmt::Display>) -> CardPinError {
         AuthError::Transport(t) => CardPinError::Transport(format!("{t}")),
         AuthError::PinPolicy(r) => CardPinError::PinPolicy(r),
         AuthError::RetryFloor(refusal) => CardPinError::RetryFloor(refusal),
+        AuthError::Pin2ChangeRequired => {
+            CardPinError::Transport("Change PIN 2 so you can sign documents.".to_owned())
+        }
         AuthError::UnsupportedSlot { scheme, slot } => {
             CardPinError::Transport(format!("{slot:?} is not supported under {scheme:?}"))
         }
         AuthError::Command(detail) => CardPinError::Transport(format!("auth command: {detail}")),
     }
-}
-
-/// Fail closed when `slot` cannot be managed in the current eID
-/// application context under `numbering`.
-fn ensure_manage_slot_supported(
-    numbering: PinReferenceScheme,
-    slot: PinManageSlot,
-) -> Result<(), CardPinError> {
-    if numbering == PinReferenceScheme::Estonian && slot == PinManageSlot::Pin2 {
-        return Err(CardPinError::Transport(
-            "Signature PIN 2 is not supported on Estonian eID cards yet".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 /// Fail closed on card families that do not follow FINEID S4-1
@@ -599,7 +588,6 @@ fn change_gate(
     probe: Option<PinStatus>,
     numbering: PinReferenceScheme,
 ) -> Result<(), CardPinError> {
-    ensure_manage_slot_supported(numbering, slot)?;
     if readiness == PinReadiness::AwaitsActivation {
         return Err(CardPinError::CardLooksUnactivated { slot, probe });
     }
@@ -614,16 +602,15 @@ fn change_gate(
 /// Gate for a PUK-driven reset: the reset presents the PUK, so the
 /// retry floor applies to the PUK's own counter and to nothing else.
 /// The target PIN's counter and readiness do not gate it: a PIN at
-/// two, one or no tries left, or blocked, passes while the PUK has
-/// five, four or three tries left. Where the PIN changed flag is not
+/// one or no tries left, or blocked, passes while the PUK has
+/// attempts above the retry floor. Where the PIN changed flag is not
 /// readable a blocked PIN and a never-set PIN read the same, and the
 /// PUK resets either, so the card answers for the PIN itself.
 fn unblock_gate(
-    slot: PinManageSlot,
+    _slot: PinManageSlot,
     puk: Option<PukStatus>,
     numbering: PinReferenceScheme,
 ) -> Result<(), CardPinError> {
-    ensure_manage_slot_supported(numbering, slot)?;
     puk_gate(puk, numbering)
 }
 
@@ -681,7 +668,6 @@ pub(crate) fn probe_change_gate_for_cli(
     ctx: &PinManagementCardContext,
     slot: PinManageSlot,
 ) -> Result<(), CardPinError> {
-    ensure_manage_slot_supported(ctx.numbering(), slot)?;
     let mut transport = backend.open_session(ctx.reader_id(), ReaderAccessCap::Read)?;
     transport
         .select_pkcs15_application()
@@ -710,7 +696,6 @@ pub(crate) fn probe_unblock_gate_for_cli(
     ctx: &PinManagementCardContext,
     slot: PinManageSlot,
 ) -> Result<Option<PinStatus>, CardPinError> {
-    ensure_manage_slot_supported(ctx.numbering(), slot)?;
     let mut transport = backend.open_session(ctx.reader_id(), ReaderAccessCap::Read)?;
     transport
         .select_pkcs15_application()
@@ -727,13 +712,12 @@ pub(crate) fn probe_unblock_gate_for_cli(
 }
 
 /// PIN change with the current PIN. Refuses on the retry floor before any
-/// modify APDU, so a PIN at two or one tries left is never presented.
+/// modify APDU, so a PIN at one try left is never presented.
 pub(crate) fn change_pin_first_for_cli(
     backend: PcscBackend,
     ctx: PinManagementCardContext,
     options: ChangePinOptions,
 ) -> Result<ChangePinReport, CardPinError> {
-    ensure_manage_slot_supported(ctx.numbering(), options.slot)?;
     // The typestate parameter `ctx` proves the caller is on a
     // PIN-management command path (operator intent: card is
     // activated). The compiler refuses to let
@@ -800,7 +784,7 @@ pub(crate) fn change_pin_first_for_cli(
 /// reissue required. The card's own outcome (wrong-PUK with
 /// retries-left, PUK locked, etc.) is surfaced via
 /// [`UnblockPinReport::outcome`]. The PUK is refused before it is sent
-/// at two or one PUK tries left and at an unreadable counter; at no
+/// at one PUK try left and at an unreadable counter; at no
 /// tries left or blocked the reset goes to the card, which answers for
 /// itself and spends nothing, since the holder's code may be a PUK or
 /// an activation code and the software cannot tell.
@@ -817,7 +801,6 @@ pub fn unblock_pin_first(
     ctx: PinManagementCardContext,
     options: UnblockPinOptions,
 ) -> Result<UnblockPinReport, CardPinError> {
-    ensure_manage_slot_supported(ctx.numbering(), options.slot)?;
     let person = ctx.identity().person_string();
     let card_serial = ctx.identity().best_serial().unwrap_or("").to_owned();
     crate::events::CardTarget {
@@ -1871,9 +1854,9 @@ mod gate_tests {
     use crate::test_util::{TestResult, check_true};
 
     /// Tries left at which a PIN attempt is served.
-    const SERVED: &[u8] = &[5, 4, 3];
+    const SERVED: &[u8] = &[5, 4, 3, 2];
     /// Tries left at which a PIN attempt is refused.
-    const BELOW_FLOOR: &[u8] = &[2, 1];
+    const BELOW_FLOOR: &[u8] = &[1];
     /// A counter only the card can judge: the command goes to it.
     const NO_TRIES: u8 = 0;
     /// A status word outside the modeled set.
@@ -1890,7 +1873,7 @@ mod gate_tests {
     }
 
     #[test]
-    fn a_change_is_served_at_five_four_and_three_tries() -> TestResult {
+    fn a_change_is_served_from_five_down_to_two_tries() -> TestResult {
         for &slot in SLOTS {
             for &readiness in NOT_AWAITING {
                 for &count in SERVED {
@@ -1921,7 +1904,7 @@ mod gate_tests {
     }
 
     #[test]
-    fn a_change_is_refused_at_two_and_one_tries() -> TestResult {
+    fn a_change_is_refused_at_one_try() -> TestResult {
         for &slot in SLOTS {
             let pin = match slot {
                 PinManageSlot::Pin1 => "PIN 1",
@@ -1998,11 +1981,11 @@ mod gate_tests {
         Ok(())
     }
 
-    /// The PUK's last two tries: refused before the card is commanded.
-    const PUK_LAST_TRIES: &[u8] = &[2, 1];
+    /// The PUK's last try: refused before the card is commanded.
+    const PUK_LAST_TRIES: &[u8] = &[1];
 
     #[test]
-    fn a_puk_reset_is_refused_at_two_or_one_puk_tries() -> TestResult {
+    fn a_puk_reset_is_refused_at_one_puk_try() -> TestResult {
         for &puk in PUK_LAST_TRIES {
             let refused = unblock_gate(
                 PinManageSlot::Pin1,
@@ -2060,7 +2043,7 @@ mod gate_tests {
     /// Under the organization numbering the PIN changed flag is not
     /// read, so a PIN at no tries left judges as awaiting activation
     /// whether it was blocked or never set. The reset ignores that
-    /// judgement: the PUK at five tries passes, at two or one is refused.
+    /// judgement: the PUK at five tries passes, at one is refused.
     #[test]
     fn a_pin_at_no_tries_left_meets_only_the_puk_floor() -> TestResult {
         let exhausted = remaining(NO_TRIES)?;
@@ -2170,27 +2153,23 @@ mod gate_tests {
             "Estonian PIN1 above 3-try limit is refused as unreadable",
         )?;
         check_true(
-            matches!(
-                change_gate(
-                    PinManageSlot::Pin2,
-                    PinReadiness::Activated,
-                    Some(remaining(estonian_limit)?),
-                    PinReferenceScheme::Estonian,
-                ),
-                Err(CardPinError::Transport(_))
-            ),
-            "Estonian PIN2 change fails closed",
+            change_gate(
+                PinManageSlot::Pin2,
+                PinReadiness::Undecided,
+                Some(remaining(estonian_limit)?),
+                PinReferenceScheme::Estonian,
+            )
+            .is_ok(),
+            "Estonian PIN2 change is served at 3 tries",
         )?;
         check_true(
-            matches!(
-                unblock_gate(
-                    PinManageSlot::Pin2,
-                    Some(puk_remaining(estonian_limit)?),
-                    PinReferenceScheme::Estonian,
-                ),
-                Err(CardPinError::Transport(_))
-            ),
-            "Estonian PIN2 unblock fails closed",
+            unblock_gate(
+                PinManageSlot::Pin2,
+                Some(puk_remaining(estonian_limit)?),
+                PinReferenceScheme::Estonian,
+            )
+            .is_ok(),
+            "Estonian PIN2 unblock is served at 3 PUK tries",
         )?;
 
         struct NeverTransmitting;

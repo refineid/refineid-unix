@@ -21,8 +21,8 @@
 //! the shared retry floor.
 
 pub use refineid_auth::credentials::{
-    FINEID_PIN1_MIN_LENGTH, FINEID_PIN2_MIN_LENGTH, PIN_MAX_LENGTH, PIN_MIN_LENGTH, PUK_MAX_LENGTH,
-    PUK_MIN_LENGTH,
+    ESTONIAN_PIN2_MIN_LENGTH, FINEID_PIN1_MIN_LENGTH, FINEID_PIN2_MIN_LENGTH, PIN_MAX_LENGTH,
+    PIN_MIN_LENGTH, PUK_MAX_LENGTH, PUK_MIN_LENGTH,
 };
 pub use refineid_auth::verify::VERIFY_INS;
 pub use refineid_auth::{
@@ -34,7 +34,8 @@ pub use refineid_auth::{
     PUK_REFERENCE_ESTONIAN, PUK_REFERENCE_ORGANIZATIONAL, PasswordLengthRange, PinChangeRecord,
     PinManageOps, PinReferenceScheme, PinSlot, PinStatus, RetryFloorRefusal, VerifyOutcome,
     classify_manage_sw, classify_pin_status_sw, classify_verify_sw,
-    pin1_status_permits_reusable_cache, read_pin_change_record, read_puk_status_from_container,
+    pin1_status_permits_reusable_cache, read_pin_change_record, read_pin_change_record_with_scheme,
+    read_puk_status_from_container, read_puk_status_from_container_with_scheme,
 };
 
 use refineid_apdu::{ApduClass, CommandHeader};
@@ -303,6 +304,10 @@ pub enum AuthError<TE> {
     /// The retry floor refused the credential before any credential-bearing
     /// command was sent.
     RetryFloor(RetryFloorRefusal),
+    /// The card enforces changing its initial Signature PIN 2 before
+    /// qualified document signing is allowed (EstEID 2025 `DF 2F == 00`).
+    /// No `VERIFY` PIN 2 APDU was transmitted.
+    Pin2ChangeRequired,
     /// The requested PIN slot is not supported in this application
     /// context under `scheme`; no APDU was sent.
     UnsupportedSlot {
@@ -322,6 +327,7 @@ impl<TE: core::fmt::Display> core::fmt::Display for AuthError<TE> {
             Self::Transport(e) => write!(f, "auth transport: {e}"),
             Self::PinPolicy(reason) => write!(f, "auth pin policy: {reason}"),
             Self::RetryFloor(refusal) => write!(f, "{refusal}"),
+            Self::Pin2ChangeRequired => f.write_str("Change PIN 2 so you can sign documents."),
             Self::UnsupportedSlot { scheme, slot } => {
                 write!(f, "auth: {slot:?} is not supported under {scheme:?}")
             }
@@ -514,6 +520,7 @@ fn map_core_read_auth_error<E>(
         refineid_auth::AuthError::PinLength(refusal) => {
             AuthError::PinPolicy(pin_length_refusal_to_policy(refusal))
         }
+        refineid_auth::AuthError::Pin2ChangeRequired => AuthError::Pin2ChangeRequired,
         refineid_auth::AuthError::UnsupportedSlot { scheme, slot } => {
             AuthError::UnsupportedSlot { scheme, slot }
         }
@@ -538,25 +545,11 @@ fn map_core_session_auth_error<E>(
         refineid_auth::AuthError::PinLength(refusal) => {
             AuthError::PinPolicy(pin_length_refusal_to_policy(refusal))
         }
+        refineid_auth::AuthError::Pin2ChangeRequired => AuthError::Pin2ChangeRequired,
         refineid_auth::AuthError::UnsupportedSlot { scheme, slot } => {
             AuthError::UnsupportedSlot { scheme, slot }
         }
     }
-}
-
-/// Fail closed when `slot` cannot be addressed in the current application
-/// context under `scheme`.
-const fn ensure_slot_supported<TE>(
-    scheme: PinReferenceScheme,
-    slot: PinSlot,
-) -> Result<(), AuthError<TE>> {
-    if matches!(
-        (scheme, slot),
-        (PinReferenceScheme::Estonian, PinSlot::Pin2)
-    ) {
-        return Err(AuthError::UnsupportedSlot { scheme, slot });
-    }
-    Ok(())
 }
 
 /// Build the FINEID S1 v4.2 §3.15.2 `GET DATA` query for `reference`'s PIN
@@ -669,7 +662,6 @@ pub trait PinOps: CardTransport {
     where
         Self: Sized,
     {
-        ensure_slot_supported(scheme, slot)?;
         if gates_esign_directory(scheme, slot) {
             let entered = self
                 .select_esign_directory()
@@ -737,7 +729,6 @@ pub trait PinOps: CardTransport {
     where
         Self: Sized,
     {
-        ensure_slot_supported(lengths.numbering(), slot)?;
         let current_secret = current_pin.into_unvalidated_secret();
         let new_secret = new_pin.into_unvalidated_secret();
         let outcome = match slot {
@@ -777,7 +768,6 @@ pub trait PinOps: CardTransport {
     where
         Self: Sized,
     {
-        ensure_slot_supported(lengths.numbering(), target)?;
         let Some(puk_range) = lengths.puk().accepted() else {
             return Err(AuthError::PinPolicy(PinPolicyReason::NoAcceptedLength));
         };
@@ -925,13 +915,50 @@ pub trait PinOps: CardTransport {
     where
         Self: Sized,
     {
-        let record =
-            read_pin_change_record(&mut CoreReads(self), slot).map_err(map_core_read_auth_error)?;
+        self.pin_changed_flag_with_scheme(slot, PinReferenceScheme::Citizen)
+    }
+
+    /// Probe the "PIN changed" flag (`DF 2F`) for `slot` under `scheme`
+    /// (FINEID S1 v4.2 §3.15.2; EstEID 2025 `GED24035_015` §8.3.4),
+    /// delegated to `refineid-auth`.
+    ///
+    /// # Errors
+    /// Transport failure only.
+    fn pin_changed_flag_with_scheme(
+        &mut self,
+        slot: PinSlot,
+        scheme: PinReferenceScheme,
+    ) -> Result<Option<bool>, AuthError<TxError<Self>>>
+    where
+        Self: Sized,
+    {
+        let record = read_pin_change_record_with_scheme(&mut CoreReads(self), scheme, slot)
+            .map_err(map_core_read_auth_error)?;
         Ok(match record {
             PinChangeRecord::Changed => Some(true),
             PinChangeRecord::Unchanged => Some(false),
             PinChangeRecord::Unreadable => None,
         })
+    }
+
+    /// Whether the card enforces changing its initial Signature PIN 2
+    /// before document signing is allowed (`EstEID 2025` `DF 2F == 00`),
+    /// delegated to `refineid-auth`.
+    ///
+    /// # Errors
+    /// Transport failure only.
+    fn pin2_requires_change_before_signing_with_scheme(
+        &mut self,
+        scheme: PinReferenceScheme,
+    ) -> Result<bool, AuthError<TxError<Self>>>
+    where
+        Self: Sized,
+    {
+        refineid_auth::PinOps::pin2_requires_change_before_signing_with_scheme(
+            &mut CoreReads(self),
+            scheme,
+        )
+        .map_err(map_core_read_auth_error)
     }
 }
 
@@ -1069,7 +1096,6 @@ mod tests {
     const SW1_SUCCESS: u8 = 0x90;
     const SW2_SUCCESS: u8 = 0x00;
     const SW1_RETRY_COUNTER: u8 = 0x63;
-    const SW2_TWO_RETRIES: u8 = 0xC2;
     const SW2_THREE_RETRIES: u8 = 0xC3;
     const SW2_FIVE_RETRIES: u8 = 0xC5;
     const SW1_SECURITY: u8 = 0x69;
@@ -1349,33 +1375,169 @@ mod tests {
     }
 
     #[test]
-    fn estonian_pin2_operations_fail_closed_without_transmitting() {
+    fn estonian_pin2_verify_refuses_unchanged_df2f_and_allows_change_and_unblock() {
+        const PIN_CHANGED_TAG_HI: u8 = 0xDF;
+        const PIN_CHANGED_TAG_LO: u8 = 0x2F;
+        const PIN_CHANGED_LEN: u8 = 0x01;
+        const FLAG_UNCHANGED: u8 = 0x00;
+        const FLAG_CHANGED: u8 = 0x01;
         let lengths = CardPinLengths::not_listed(PinReferenceScheme::Estonian);
-        let mut tx = ShouldNotTransmitTx;
-        let pin = pb(b"123456");
+        let pin = pb(b"12345");
+        let new_pin = pb(b"54321");
         let puk = pb(b"12345678");
+        let get_data = pin_container_query_apdu(PIN2_REFERENCE_ESTONIAN)
+            .expect("query builds")
+            .as_bytes()
+            .to_vec();
 
+        // Unchanged DF 2F == 00 refuses verify_pin_with_scheme without sending VERIFY.
+        let mut unchanged_tx = SteppedTx {
+            script: vec![
+                (
+                    case1_probe(PIN2_REFERENCE_ESTONIAN),
+                    sw(SW1_RETRY_COUNTER, SW2_THREE_RETRIES),
+                ),
+                (
+                    get_data.clone(),
+                    ResponseApdu {
+                        body: vec![
+                            PIN_CHANGED_TAG_HI,
+                            PIN_CHANGED_TAG_LO,
+                            PIN_CHANGED_LEN,
+                            FLAG_UNCHANGED,
+                        ],
+                        sw1: SW1_SUCCESS,
+                        sw2: SW2_SUCCESS,
+                    },
+                ),
+            ],
+            cursor: 0,
+        };
         assert!(matches!(
-            tx.verify_pin_with_scheme(PinSlot::Pin2, PinReferenceScheme::Estonian, pin.clone()),
-            Err(AuthError::UnsupportedSlot {
-                scheme: PinReferenceScheme::Estonian,
-                slot: PinSlot::Pin2,
-            })
+            unchanged_tx.verify_pin_with_scheme(
+                PinSlot::Pin2,
+                PinReferenceScheme::Estonian,
+                pin.clone(),
+            ),
+            Err(AuthError::Pin2ChangeRequired)
         ));
-        assert!(matches!(
-            tx.change_pin(&lengths, PinSlot::Pin2, pin.clone(), pin.clone()),
-            Err(AuthError::UnsupportedSlot {
-                scheme: PinReferenceScheme::Estonian,
-                slot: PinSlot::Pin2,
-            })
+        assert_eq!(unchanged_tx.cursor, unchanged_tx.script.len());
+
+        // Changed DF 2F == 01 verifies PIN 2 with zero-padded stored-length block.
+        let mut verify_wire = vec![
+            PLAIN_CLASS,
+            VERIFY_INS,
+            VERIFY_MODE,
+            PIN2_REFERENCE_ESTONIAN,
+            lc(PIN2_STORED_LENGTH),
+        ];
+        verify_wire.extend_from_slice(&padded_block(
+            b"12345",
+            PIN2_STORED_LENGTH,
+            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
         ));
-        assert!(matches!(
-            tx.reset_retry_counter(&lengths, PinSlot::Pin2, puk, pin),
-            Err(AuthError::UnsupportedSlot {
-                scheme: PinReferenceScheme::Estonian,
-                slot: PinSlot::Pin2,
-            })
+        let mut changed_tx = SteppedTx {
+            script: vec![
+                (
+                    case1_probe(PIN2_REFERENCE_ESTONIAN),
+                    sw(SW1_RETRY_COUNTER, SW2_THREE_RETRIES),
+                ),
+                (
+                    get_data,
+                    ResponseApdu {
+                        body: vec![
+                            PIN_CHANGED_TAG_HI,
+                            PIN_CHANGED_TAG_LO,
+                            PIN_CHANGED_LEN,
+                            FLAG_CHANGED,
+                        ],
+                        sw1: SW1_SUCCESS,
+                        sw2: SW2_SUCCESS,
+                    },
+                ),
+                (verify_wire, ok()),
+            ],
+            cursor: 0,
+        };
+        assert_eq!(
+            changed_tx
+                .verify_pin_with_scheme(PinSlot::Pin2, PinReferenceScheme::Estonian, pin.clone())
+                .expect("changed Estonian PIN2 verifies"),
+            VerifyOutcome::Ok
+        );
+        assert_eq!(changed_tx.cursor, changed_tx.script.len());
+
+        // Change PIN 2 works on Estonian cards with 5-digit PIN 2 and zero padding.
+        let mut change_wire = vec![
+            PLAIN_CLASS,
+            CHANGE_REFERENCE_DATA_INS,
+            CHANGE_REPLACE_MODE,
+            PIN2_REFERENCE_ESTONIAN,
+            lc(PIN2_STORED_LENGTH * TWO_BLOCKS),
+        ];
+        change_wire.extend_from_slice(&padded_block(
+            b"12345",
+            PIN2_STORED_LENGTH,
+            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
         ));
+        change_wire.extend_from_slice(&padded_block(
+            b"54321",
+            PIN2_STORED_LENGTH,
+            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
+        ));
+        let mut change_tx = SteppedTx {
+            script: vec![
+                (
+                    case1_probe(PIN2_REFERENCE_ESTONIAN),
+                    sw(SW1_RETRY_COUNTER, SW2_THREE_RETRIES),
+                ),
+                (change_wire, ok()),
+            ],
+            cursor: 0,
+        };
+        assert_eq!(
+            change_tx
+                .change_pin(&lengths, PinSlot::Pin2, pin, new_pin.clone())
+                .expect("Estonian change PIN2 succeeds"),
+            ChangePinOutcome::Ok
+        );
+        assert_eq!(change_tx.cursor, change_tx.script.len());
+
+        // Unblock PIN 2 works on Estonian cards with PUK and zero-padded blocks.
+        let mut unblock_wire = vec![
+            PLAIN_CLASS,
+            RESET_RETRY_COUNTER_INS,
+            RESET_CODE_AND_NEW_MODE,
+            PIN2_REFERENCE_ESTONIAN,
+            lc(PIN2_STORED_LENGTH * TWO_BLOCKS),
+        ];
+        unblock_wire.extend_from_slice(&padded_block(
+            b"12345678",
+            PUK_STORED_LENGTH,
+            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
+        ));
+        unblock_wire.extend_from_slice(&padded_block(
+            b"54321",
+            PIN2_STORED_LENGTH,
+            refineid_auth::verify::ESTONIAN_EID_PAD_OCTET,
+        ));
+        let mut unblock_tx = SteppedTx {
+            script: vec![
+                (
+                    case1_probe(PUK_REFERENCE_ESTONIAN),
+                    sw(SW1_RETRY_COUNTER, SW2_THREE_RETRIES),
+                ),
+                (unblock_wire, ok()),
+            ],
+            cursor: 0,
+        };
+        assert_eq!(
+            unblock_tx
+                .reset_retry_counter(&lengths, PinSlot::Pin2, puk, new_pin)
+                .expect("Estonian unblock PIN2 succeeds"),
+            UnblockOutcome::Ok
+        );
+        assert_eq!(unblock_tx.cursor, unblock_tx.script.len());
     }
 
     #[test]
@@ -1407,10 +1569,11 @@ mod tests {
 
     #[test]
     fn verify_refuses_below_retry_floor_without_sending_pin() {
+        const SW2_ONE_RETRY: u8 = 0xC1;
         let mut tx = SteppedTx {
             script: vec![(
                 case1_probe(PIN1_REFERENCE_PKCS15),
-                sw(SW1_RETRY_COUNTER, SW2_TWO_RETRIES),
+                sw(SW1_RETRY_COUNTER, SW2_ONE_RETRY),
             )],
             cursor: 0,
         };

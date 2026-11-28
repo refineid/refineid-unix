@@ -363,7 +363,16 @@ impl RefineIdController {
             UserIntent::SignDocuments { pin2 } => self.sign_documents(pin2),
             UserIntent::StartPairing { code } => self.start_pairing(&code),
             UserIntent::SetRemoteUse(on) => self.set_remote_use(on),
+            UserIntent::AcknowledgeStatus => self.acknowledge_status(),
         }
+    }
+
+    /// Clears the current status message and sign outcome banner.
+    fn acknowledge_status(&self) {
+        self.update_state(|state| {
+            state.status_message.clear();
+            state.sign_result = None;
+        });
     }
 
     /// Reads the paired phone from the store. A pairing that ends without
@@ -503,19 +512,23 @@ impl RefineIdController {
                 .as_ref()
                 .filter(|_| is_local)
                 .map(|ctx| ctx.lengths);
-            // A FINEID card here signs whatever its activation scheme;
-            // Estonian eID qualified signing lives in QSCD and is
-            // refused until QSCD support lands. The phone's card signs
-            // when the pairing grants it.
+            state.pin2_requires_change_before_signing =
+                is_local && card.pin2_requires_change_before_signing();
+            // A local FINEID or EstEID 2025 card signs unless EstEID 2025
+            // still requires changing its initial PIN 2 first. The phone's
+            // card signs when the pairing grants it.
             state.signature_supported = if is_local {
-                card.report.pin_reference_scheme
-                    != refineid_lib_core::auth::PinReferenceScheme::Estonian
+                !state.pin2_requires_change_before_signing
             } else {
                 state
                     .phone
                     .as_ref()
                     .is_some_and(|phone| phone.signs_documents)
             };
+            if state.pin2_requires_change_before_signing {
+                state.pdf_documents.clear();
+                state.sign_format = SignFormat::Pades;
+            }
         } else {
             state.selected_card = None;
             state.selected_card_is_local = false;
@@ -531,6 +544,7 @@ impl RefineIdController {
             state.organization_card = false;
             state.unblock_uses_activation_code = false;
             state.signature_supported = false;
+            state.pin2_requires_change_before_signing = false;
             state.pin_lengths = None;
         }
     }
@@ -897,6 +911,9 @@ impl RefineIdController {
     /// every queued document can take.
     fn add_documents(&self, paths: Vec<PathBuf>) {
         self.update_state(|state| {
+            if state.pin2_requires_change_before_signing {
+                return;
+            }
             for p in paths {
                 if !state.pdf_documents.contains(&p) {
                     state.pdf_documents.push(p);
@@ -933,7 +950,7 @@ impl RefineIdController {
     fn sign_documents(self: &Arc<Self>, pin2: Option<PinBytes>) {
         let (source, reader, serial, documents, format, phone) = {
             let state = self.state();
-            if !state.signature_supported {
+            if !state.signature_supported || state.pin2_requires_change_before_signing {
                 return;
             }
             let Some(card) = state.selected_card.and_then(|idx| state.cards.get(idx)) else {
@@ -1033,7 +1050,11 @@ impl RefineIdController {
                 results.push((batch.clone(), res));
             }
 
+            let any_failed = results.iter().any(|(_, outcome)| outcome.is_err());
             controller.show_sign_outcome(&results);
+            if any_failed {
+                controller.refresh_cards();
+            }
         });
     }
 
@@ -1130,7 +1151,11 @@ impl RefineIdController {
                     vec![(batches.concat(), Err(failure.to_string()))]
                 }
             };
+            let any_failed = results.iter().any(|(_, outcome)| outcome.is_err());
             controller.show_sign_outcome(&results);
+            if any_failed {
+                controller.refresh_cards();
+            }
         });
     }
 

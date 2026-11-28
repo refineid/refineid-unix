@@ -197,6 +197,9 @@ fn auth_to_decrypt<E: fmt::Display>(e: AuthError<E>) -> DecryptAuthError {
         AuthError::Transport(t) => DecryptAuthError::Transport(format!("{t}")),
         AuthError::PinPolicy(r) => DecryptAuthError::PinPolicy(r),
         AuthError::RetryFloor(refusal) => DecryptAuthError::RetryFloor(refusal),
+        AuthError::Pin2ChangeRequired => {
+            DecryptAuthError::Transport("Change PIN 2 so you can sign documents.".to_owned())
+        }
         AuthError::UnsupportedSlot { scheme, slot } => {
             DecryptAuthError::Transport(format!("{slot:?} is not supported under {scheme:?}"))
         }

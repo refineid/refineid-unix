@@ -32,7 +32,7 @@ use refineid_lib_core::backend::{ReaderAccessCap, ReaderBackend, ReaderBackendOp
 use refineid_lib_core::crypto::digest::{Sha256, Sha384, Sha512};
 use refineid_lib_core::identity::{TokenSerial, render_token_serial};
 use refineid_lib_core::pin::PinBytes;
-use refineid_lib_core::pkcs15::{CertSlot, Pkcs15Ops as _};
+use refineid_lib_core::pkcs15::Pkcs15Ops as _;
 use refineid_lib_core::sign::{KeyRef, QualifiedSignScheme, SignError, SignOps as _};
 use refineid_lib_core::transport::CardTransport;
 use refineid_lib_core::x509::{Certificate, EcCurve, OwnedCert, PublicKeyAlgorithm};
@@ -330,8 +330,8 @@ fn read_card_leaf<T: CardTransport>(
     match purpose {
         SignPurpose::Authentication => transport.read_authentication_certificate(),
         SignPurpose::Qualified => transport
-            .read_certificate(CertSlot::Signature)
-            .or_else(|_| transport.read_certificate(CertSlot::SignatureAlt)),
+            .read_qualified_certificate_and_profile()
+            .map(|(cert, _profile)| cert),
     }
     .map(|cert| cert.as_bytes().to_vec())
     .map_err(|_| BackendFailure::SigningUnavailable("card certificate unavailable".to_owned()))
@@ -412,6 +412,19 @@ where
                 )
             }
             SignPurpose::Authentication => (KeyRef::Auth, None),
+            SignPurpose::Qualified if scheme == PinReferenceScheme::Estonian => {
+                let profile = transport
+                    .discover_estonian_qualified_signature_profile()
+                    .map_err(|_| {
+                        BackendFailure::SigningUnavailable(
+                            "qualified signature profile unavailable".to_owned(),
+                        )
+                    })?;
+                (
+                    KeyRef::discovered_qualified(profile.sign_key_reference()),
+                    Some(profile.application_aid().clone()),
+                )
+            }
             SignPurpose::Qualified => (
                 QualifiedSignScheme::try_from(scheme)
                     .map(KeyRef::Sign)
@@ -445,6 +458,26 @@ where
                 "credential retry state refuses the sign".to_owned(),
             ));
         }
+        let pin_blocked = matches!(status, refineid_lib_core::auth::PinStatus::Locked)
+            || matches!(
+                status,
+                refineid_lib_core::auth::PinStatus::Remaining(retries) if retries.is_exhausted()
+            );
+        if request.purpose == SignPurpose::Qualified && !pin_blocked {
+            match transport.pin2_requires_change_before_signing_with_scheme(scheme) {
+                Ok(true) => {
+                    return Err(BackendFailure::CredentialRefused(
+                        "Change PIN 2 so you can sign documents.".to_owned(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    return Err(BackendFailure::SigningUnavailable(
+                        "sign chain failed".to_owned(),
+                    ));
+                }
+            }
+        }
         // A signature always reads what it signs with from the card;
         // the cache is refreshed, never trusted blindly.
         let leaf = self.refresh_leaf(&mut transport, request.purpose)?;
@@ -474,6 +507,11 @@ where
                 refineid_lib_core::auth::AuthError::RetryFloor(_) => {
                     BackendFailure::CredentialRefused(
                         "credential retry state refuses the sign".to_owned(),
+                    )
+                }
+                refineid_lib_core::auth::AuthError::Pin2ChangeRequired => {
+                    BackendFailure::CredentialRefused(
+                        "Change PIN 2 so you can sign documents.".to_owned(),
                     )
                 }
                 refineid_lib_core::auth::AuthError::Transport(_)

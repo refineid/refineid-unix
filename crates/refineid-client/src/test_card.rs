@@ -46,10 +46,22 @@ const HEADER_LEN: usize = 4;
 const PROBE_LEN: usize = HEADER_LEN + 1;
 /// Fill byte of the card's synthetic PSO answers.
 const ANSWER_FILL: u8 = b'S';
-/// A PIN counter the retry floor serves (five, four or three tries).
+/// A PIN counter the retry floor serves (five through two tries).
 pub(crate) const TRIES_SERVED: u8 = 5;
-/// A PIN counter the retry floor refuses (two, one or no tries).
-pub(crate) const TRIES_BELOW_FLOOR: u8 = 2;
+/// A PIN counter the retry floor refuses (one or no tries).
+pub(crate) const TRIES_BELOW_FLOOR: u8 = 1;
+/// ISO 7816-4 GET DATA instruction byte for PIN container records.
+const GET_DATA_INS: u8 = 0xCB;
+/// First byte of the two-byte `DF 2F` PIN-changed TLV tag.
+const PIN_CHANGED_TAG_HI: u8 = 0xDF;
+/// Second byte of the two-byte `DF 2F` PIN-changed TLV tag.
+const PIN_CHANGED_TAG_LO: u8 = 0x2F;
+/// Length of the one-byte `DF 2F` PIN-changed value.
+const PIN_CHANGED_LEN: u8 = 0x01;
+/// `DF 2F` value indicating an unchanged initial PIN.
+const PIN_UNCHANGED_FLAG: u8 = 0x00;
+/// `DF 2F` value indicating a changed PIN.
+const PIN_CHANGED_FLAG: u8 = 0x01;
 /// The certificate the card holds in every slot: the public DVV root,
 /// a real certificate standing in for the card's own.
 pub(crate) const CERTIFICATE: &[u8] = include_bytes!("../test-vectors/dvv-gov-root-ca-g3-rsa.der");
@@ -91,6 +103,8 @@ pub(crate) struct SyntheticCard {
     pub(crate) selected_file: SelectedFile,
     /// Whether to reject PIN verification attempts.
     pub(crate) reject_pin: bool,
+    /// Optional `DF 2F` PIN-2 changed flag returned by `GET DATA` on Estonian cards.
+    pub(crate) pin2_changed: Option<bool>,
     /// Count of credential VERIFY (non-probe) and MSE/PSO APDUs observed.
     pub(crate) credential_or_sign_apdus: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -108,11 +122,13 @@ impl SyntheticCard {
             token_info: Some(TOKEN_INFO_A),
             selected_file: SelectedFile::Certificate,
             reject_pin: false,
+            pin2_changed: None,
             credential_or_sign_apdus: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
-    /// An Estonian eID synthetic card answering only Estonian PIN1 probes.
+    /// An Estonian eID synthetic card answering Estonian PIN1/PIN2/PUK probes
+    /// and optional `GET DATA` (`DF 2F`) queries.
     ///
     /// # Errors
     /// `tries` is not a counter value.
@@ -124,6 +140,7 @@ impl SyntheticCard {
             token_info: Some(TOKEN_INFO_A),
             selected_file: SelectedFile::Certificate,
             reject_pin: false,
+            pin2_changed: Some(false),
             credential_or_sign_apdus: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
@@ -137,6 +154,7 @@ impl SyntheticCard {
             token_info: Some(TOKEN_INFO_A),
             selected_file: SelectedFile::Certificate,
             reject_pin: true,
+            pin2_changed: None,
             credential_or_sign_apdus: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
@@ -153,6 +171,7 @@ impl SyntheticCard {
             token_info: Some(TOKEN_INFO_B),
             selected_file: SelectedFile::Certificate,
             reject_pin: false,
+            pin2_changed: None,
             credential_or_sign_apdus: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
@@ -176,6 +195,7 @@ impl SyntheticCard {
             if self.scheme == PinReferenceScheme::Estonian {
                 let p2 = apdu.get(P2_INDEX).copied();
                 let allowed = p2 == Some(PinReferenceScheme::Estonian.reference(PinSlot::Pin1))
+                    || p2 == Some(PinReferenceScheme::Estonian.reference(PinSlot::Pin2))
                     || p2 == Some(PinReferenceScheme::Estonian.puk_reference());
                 if !allowed {
                     return respond(Vec::new(), StatusWord::ReferenceDataNotFound);
@@ -191,6 +211,25 @@ impl SyntheticCard {
             } else {
                 respond(Vec::new(), StatusWord::Success)
             };
+        }
+        if ins == Some(GET_DATA_INS) && self.scheme == PinReferenceScheme::Estonian {
+            if let Some(changed) = self.pin2_changed {
+                let flag = if changed {
+                    PIN_CHANGED_FLAG
+                } else {
+                    PIN_UNCHANGED_FLAG
+                };
+                return respond(
+                    vec![
+                        PIN_CHANGED_TAG_HI,
+                        PIN_CHANGED_TAG_LO,
+                        PIN_CHANGED_LEN,
+                        flag,
+                    ],
+                    StatusWord::Success,
+                );
+            }
+            return respond(Vec::new(), StatusWord::ReferenceDataNotFound);
         }
         if ins == Some(ReadBinary::INS) {
             return self.read_binary(apdu);

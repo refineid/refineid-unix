@@ -92,23 +92,27 @@ impl ManagedCard {
 
     /// Whether a change with the current PIN passes the retry floor for
     /// `slot`: within the card profile's safe retry counts, or already
-    /// verified. PIN2 on Estonian eID cards lives in the separate QSCD
-    /// application and is refused here.
+    /// verified.
     pub fn pin_change_available(&self, slot: PinSlot, status: Option<&PinStatus>) -> bool {
         let scheme = self.report.pin_reference_scheme;
-        if matches!(
-            (scheme, slot),
-            (PinReferenceScheme::Estonian, PinSlot::Pin2)
-        ) {
-            return false;
-        }
         status.is_some_and(|&status| check_retry_floor(slot, status, scheme).is_ok())
+    }
+
+    /// Whether the card requires changing its initial Signature PIN 2 before
+    /// document signing is allowed (EstEID 2025 `DF 2F == 00`).
+    #[must_use]
+    pub const fn pin2_requires_change_before_signing(&self) -> bool {
+        self.report.pin2_requires_change_before_signing()
     }
 
     /// Each PIN's readiness ([`PinReadiness::judge`]), PIN 1 then
     /// PIN 2, under the card's activation scheme; without a scheme
-    /// only the PIN changed flag decides.
+    /// only the PIN changed flag decides. Estonian eID cards do not
+    /// use FINEID factory activation.
     pub fn pin_readiness(&self) -> [PinReadiness; 2] {
+        if self.report.pin_reference_scheme == PinReferenceScheme::Estonian {
+            return [PinReadiness::Undecided, PinReadiness::Undecided];
+        }
         let scheme = self.activation_context.as_ref().map(|ctx| ctx.scheme);
         let report = &self.report;
         [
@@ -301,6 +305,9 @@ pub struct UiState {
     pub organization_card: bool,
     /// Whether the card model supports digital signatures.
     pub signature_supported: bool,
+    /// Whether the selected local card requires changing its initial
+    /// Signature PIN 2 before document signing is allowed (EstEID 2025).
+    pub pin2_requires_change_before_signing: bool,
     /// The PIN and PUK lengths the card in a reader here accepts where
     /// PINs are set, read in its activation session; `None` when they
     /// were not read, and the FINEID bounds apply.
@@ -361,6 +368,7 @@ impl Default for UiState {
             unblock_uses_activation_code: false,
             organization_card: false,
             signature_supported: false,
+            pin2_requires_change_before_signing: false,
             pin_lengths: None,
             has_local_card: false,
             selected_card_is_local: false,
@@ -433,6 +441,8 @@ pub enum UserIntent {
     },
     /// Turn remote use on or off. Off forgets the paired phone.
     SetRemoteUse(bool),
+    /// Acknowledge and clear the current status/error outcome banner.
+    AcknowledgeStatus,
 }
 
 #[cfg(test)]

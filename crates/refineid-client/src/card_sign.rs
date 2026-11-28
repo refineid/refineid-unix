@@ -286,10 +286,12 @@ pub enum SignErrorKind {
         /// `AuthenticationFailed`, ...).
         outcome: VerifyOutcome,
     },
-    /// The retry floor refused the VERIFY: the card reports two, one or
-    /// no tries left, the PIN blocked, or no readable counter. No APDU
-    /// that can spend an attempt went out.
+    /// The retry floor refused the VERIFY: the card reports one try left
+    /// or no readable counter. No APDU that can spend an attempt went out.
     RetryFloor(RetryFloorRefusal),
+    /// The card requires changing its initial Signature PIN 2 before
+    /// document signing is allowed (EstEID 2025 `DF 2F == 00`).
+    Pin2ChangeRequired,
     /// PIN entry ended without a PIN; nothing was presented.
     PinEntry(PinEntryError),
     /// Local-policy rejection (PIN length / non-digit) before any
@@ -408,6 +410,7 @@ impl fmt::Display for SignErrorKind {
                 ..
             } => write!(f, "internal: PinRejected(Ok) is not an error state"),
             Self::RetryFloor(refusal) => write!(f, "{refusal}"),
+            Self::Pin2ChangeRequired => f.write_str("Change PIN 2 so you can sign documents."),
             Self::PinEntry(e) => write!(f, "{e}"),
             Self::PinPolicy { slot, reason } => {
                 write!(f, "{} rejected locally: {reason}", slot.pin_label())
@@ -732,6 +735,7 @@ fn auth_err_to_sign_kind<TE: fmt::Display>(slot: SignSlot, error: AuthError<TE>)
         AuthError::Transport(t) => SignErrorKind::Transport(format!("{t}")),
         AuthError::PinPolicy(reason) => SignErrorKind::PinPolicy { slot, reason },
         AuthError::RetryFloor(refusal) => SignErrorKind::RetryFloor(refusal),
+        AuthError::Pin2ChangeRequired => SignErrorKind::Pin2ChangeRequired,
         AuthError::UnsupportedSlot { scheme, slot: pin } => {
             SignErrorKind::Transport(format!("{pin:?} is not supported under {scheme:?}"))
         }
@@ -746,18 +750,36 @@ fn sign_chain<T: CardTransport>(
     input_bytes: &[u8],
     input_sha256: Sha256,
 ) -> Result<SignChainOutput, SignErrorKind> {
-    let (cert_der, discovered_profile) = match slot.cert_slot() {
-        CertSlot::Authentication => transport.read_authentication_certificate_and_profile(),
-        CertSlot::Signature => transport
-            .read_certificate(CertSlot::Signature)
-            .or_else(|_| transport.read_certificate(CertSlot::SignatureAlt))
-            .map(|der| (der, None)),
-        other => transport.read_certificate(other).map(|der| (der, None)),
-    }
-    .map_err(|e| SignErrorKind::CertUnavailable {
-        slot,
-        detail: format!("read: {e}"),
-    })?;
+    let (cert_der, discovered_aid, discovered_key_ref) =
+        match slot.cert_slot() {
+            CertSlot::Authentication => transport
+                .read_authentication_certificate_and_profile()
+                .map(|(der, profile)| {
+                    let aid = profile.as_ref().map(|item| item.application_aid().clone());
+                    let key_ref = profile
+                        .as_ref()
+                        .map(|item| KeyRef::discovered_auth(item.auth_key_reference()));
+                    (der, aid, key_ref)
+                }),
+            CertSlot::Signature => {
+                transport
+                    .read_qualified_certificate_and_profile()
+                    .map(|(der, profile)| {
+                        let aid = profile.as_ref().map(|item| item.application_aid().clone());
+                        let key_ref = profile
+                            .as_ref()
+                            .map(|item| KeyRef::discovered_qualified(item.sign_key_reference()));
+                        (der, aid, key_ref)
+                    })
+            }
+            other => transport
+                .read_certificate(other)
+                .map(|der| (der, None, None)),
+        }
+        .map_err(|e| SignErrorKind::CertUnavailable {
+            slot,
+            detail: format!("read: {e}"),
+        })?;
     let cert_owned =
         OwnedCert::from_der(cert_der.as_bytes()).map_err(|e| SignErrorKind::CertUnavailable {
             slot,
@@ -773,14 +795,27 @@ fn sign_chain<T: CardTransport>(
     let scheme = transport
         .resolve_pin_reference_scheme()
         .map_err(|e| auth_err_to_sign_kind(slot, e))?;
-    let key_ref = match (slot, discovered_profile.as_ref()) {
-        (SignSlot::Auth, Some(profile)) => KeyRef::discovered_auth(profile.auth_key_reference()),
-        _ => slot.key_ref(scheme)?,
+    let key_ref = match discovered_key_ref {
+        Some(key_ref) => key_ref,
+        None => slot.key_ref(scheme)?,
     };
     let status = transport
         .pin_status_with_scheme(slot.pin_slot(), scheme)
         .map_err(|e| auth_err_to_sign_kind(slot, e))?;
     check_retry_floor(slot.pin_slot(), status, scheme).map_err(SignErrorKind::RetryFloor)?;
+    let pin_blocked = matches!(status, refineid_lib_core::auth::PinStatus::Locked)
+        || matches!(
+            status,
+            refineid_lib_core::auth::PinStatus::Remaining(retries) if retries.is_exhausted()
+        );
+    if slot == SignSlot::Qualified
+        && !pin_blocked
+        && transport
+            .pin2_requires_change_before_signing_with_scheme(scheme)
+            .map_err(|e| auth_err_to_sign_kind(slot, e))?
+    {
+        return Err(SignErrorKind::Pin2ChangeRequired);
+    }
     // The prompt is the one moment the card is out of the flow's hands,
     // so the card that answers VERIFY must be the card that was checked.
     let bound = live_token_serial(transport)?;
@@ -790,9 +825,9 @@ fn sign_chain<T: CardTransport>(
             CARD_CHANGED_DURING_PROMPT.to_owned(),
         ));
     }
-    if let Some(profile) = discovered_profile.as_ref() {
+    if let Some(aid) = discovered_aid.as_ref() {
         transport
-            .select_core_application(profile.application_aid())
+            .select_core_application(aid)
             .map_err(|e| SignErrorKind::Transport(format!("select discovered application: {e}")))?;
     }
     let outcome = transport
@@ -947,7 +982,9 @@ mod tests {
     use super::*;
     use crate::test_util::{TestResult, check, check_true};
     use refineid_lib_core::apdu::status_word::PinRetries;
-    use refineid_lib_core::sign::{KEY_REF_AUTH, KEY_REF_SIGN, ORG_QUALIFIED_KEY_REF};
+    use refineid_lib_core::sign::{
+        ESTONIAN_QUALIFIED_KEY_REF, KEY_REF_AUTH, KEY_REF_SIGN, ORG_QUALIFIED_KEY_REF,
+    };
 
     // ---- SignSlot: the FINEID slot -> {key ref, PIN, cert}
     // mapping (S1 v4.2 §3.5). Getting any of these wrong signs
@@ -986,12 +1023,10 @@ mod tests {
             &ORG_QUALIFIED_KEY_REF,
             "organizational qualified key ref",
         )?;
-        check_true(
-            matches!(
-                s.key_ref(PinReferenceScheme::Estonian),
-                Err(SignErrorKind::Transport(_))
-            ),
-            "Estonian qualified key fails closed",
+        check(
+            &s.key_ref(PinReferenceScheme::Estonian)?.as_u8(),
+            &ESTONIAN_QUALIFIED_KEY_REF,
+            "Estonian qualified key ref",
         )?;
         check_true(matches!(s.pin_slot(), PinSlot::Pin2), "qualified pin slot")?;
         check_true(
@@ -1132,6 +1167,12 @@ mod tests {
                 .to_string()
                 .contains("local verify failed: digest mismatch"),
             "local verify failed",
+        )?;
+        check_true(
+            SignErrorKind::Pin2ChangeRequired
+                .to_string()
+                .contains("Change PIN 2"),
+            "pin2 change required",
         )?;
         check_true(
             SignErrorKind::Transport("reader vanished".to_owned())
@@ -1339,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn estonian_qualified_signing_fails_closed_before_prompting() -> TestResult {
+    fn estonian_unchanged_initial_pin2_refuses_before_prompting() -> TestResult {
         let card = SyntheticCard::estonian(PinReferenceScheme::Estonian.pin_retry_limit())?;
         let backend = SyntheticBackend::one_reader(true, card.clone());
         let dir = TempDir::new("estonian-sign-qualified")?;
@@ -1355,8 +1396,8 @@ mod tests {
         };
         let result = sign_with_slot(backend, SignSlot::Qualified, options);
         check_true(
-            matches!(result, Err(SignErrorKind::Transport(_))),
-            "Estonian qualified signing fails closed",
+            matches!(result, Err(SignErrorKind::Pin2ChangeRequired)),
+            "Estonian unchanged initial PIN 2 refuses signing",
         )?;
         check(&prompts(&asked), &0, "never prompts for PIN2")?;
         check(

@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! FLTK presentation driver for RefineID: the one window of
-//! `doc/gui-architecture.md` in FLTK's own widgets.
+//! FLTK presentation driver for RefineID: styled closely after the macOS
+//! single-window layout (`doc/gui-architecture.md`).
 //!
-//! The window is a column of sections that show and hide by state; the
-//! remote-use switch, or the button that opens the PIN codes window, sits
-//! at the right of the top row.
+//! From the top: a rounded bordered status/identity box with a matching
+//! rounded PIN Codes button box (or Remote Access switch when no local card
+//! is present) 4 px to its right; below it either the boxed orange
+//! EstEID 2025 initial-PIN-2 notice or the rounded document drop/pile box,
+//! optional `PDF`/`ASiC-E` format toggle when all queued files are PDFs,
+//! and centered `Sign…` action button opening a modal PIN 2 prompt for
+//! local cards.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -25,7 +29,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use fltk::app::{self, Receiver, Scheme};
-use fltk::button::{Button, RadioButton, RadioRoundButton, ToggleButton};
+use fltk::button::{Button, RadioButton, ToggleButton};
 use fltk::dialog::{FileDialogType, NativeFileChooser};
 use fltk::draw;
 use fltk::enums::{Align, CallbackTrigger, Color, Event, Font, FrameType, Key};
@@ -40,7 +44,8 @@ use refineid_gui_core::driver::UiDriver;
 use refineid_gui_core::error::GuiCoreError;
 use refineid_gui_core::model::{CanRequest, SignFormat, UiState, UserIntent};
 use refineid_gui_core::window::{
-    self, IdentityLine, PinTask, Recovery, WindowContent, activation_complete, digits_only,
+    self, IdentityLine, PinCodesButtonTone, PinTask, Recovery, WindowContent, activation_complete,
+    digits_only,
 };
 use refineid_lib_core::can::{CAN_DIGITS, Can};
 use refineid_lib_core::pin::PinBytes;
@@ -48,14 +53,86 @@ use refineid_rapp_core::offer::{
     PAIRING_CODE_GROUP_SIZE, PAIRING_CODE_LENGTH, pairing_code_character,
 };
 
-/// The window's width and height, in pixels.
+/// The window's width and height, in pixels (`560` matching macOS).
 const WINDOW_WIDTH: i32 = 560;
-const WINDOW_HEIGHT: i32 = 520;
-/// The margin around the content and the gap between its sections.
+const WINDOW_HEIGHT: i32 = 480;
+/// Outer margin (`formInset = 20`) and section gap (`readySpacing = 10`).
 const MARGIN: i32 = 20;
 const GAP: i32 = 10;
+/// Gap between the status/identity box and the PIN Codes / remote box.
+const IDENTITY_KEY_GAP: i32 = 4;
 /// The width of the content between the margins.
 const CONTENT_WIDTH: i32 = WINDOW_WIDTH - 2 * MARGIN;
+/// Height of the top status row and PIN Codes button box (`45` on macOS).
+const STATUS_ROW_HEIGHT: i32 = 45;
+/// Width of the PIN Codes / remote button box beside the status box.
+const TOOL_BOX_WIDTH: i32 = 48;
+/// Width of the `OK` acknowledgement button inside the status box.
+const OK_BUTTON_WIDTH: i32 = 56;
+/// Height of the `OK` button inside the status box.
+const OK_BUTTON_HEIGHT: i32 = 28;
+/// Horizontal padding inside rounded panels.
+const PANEL_PAD: i32 = 10;
+/// Compact inset inside panels and pile rows.
+const INSET: i32 = 8;
+/// Vertical gap inside the empty drop invitation.
+const INVITATION_TOP: i32 = 22;
+/// Small spacing between stacked labels/buttons.
+const TIGHT_GAP: i32 = 4;
+/// Vertical offset for pile footer links.
+const PILE_FOOTER_GAP: i32 = 6;
+/// Width of each pile footer link button (`Add…` / `Clear`).
+const PILE_LINK_WIDTH: i32 = 76;
+/// Horizontal inset from right edge for `Add…` and `Clear` buttons.
+const PILE_ADD_OFFSET: i32 = 170;
+const PILE_CLEAR_OFFSET: i32 = 86;
+/// Scrollbar inset inside the pile scroll area.
+const PILE_SCROLL_INSET: i32 = 36;
+/// Width of each format radio toggle (`PDF` / `ASiC-E`).
+const FORMAT_BUTTON_WIDTH: i32 = 84;
+/// Width of modal PIN 2 prompt action buttons (`Cancel` / `Sign`).
+const PROMPT_BUTTON_WIDTH: i32 = 96;
+/// Extra vertical spacing above modal PIN 2 prompt buttons.
+const PROMPT_BUTTON_GAP: i32 = 16;
+/// Divisor for halving dimensions when centering widgets.
+const HALF: i32 = 2;
+/// Font size for the status/identity line.
+const STATUS_FONT_SIZE: i32 = 14;
+/// Horizontal padding on both sides of a panel (`2 * PANEL_PAD`).
+const PANEL_PAD_BOTH: i32 = PANEL_PAD * HALF;
+/// Horizontal text padding when the `OK` button is shown inside the status box.
+const STATUS_TEXT_OK_INSET: i32 = PANEL_PAD_BOTH + TIGHT_GAP;
+/// Background RGB channels for FLTK's global theme.
+const BG_R: u8 = 245;
+const BG_G: u8 = 246;
+const BG_B: u8 = 248;
+/// Foreground RGB channels for FLTK's global theme.
+const FG_R: u8 = 33;
+const FG_G: u8 = 37;
+const FG_B: u8 = 41;
+/// Stroke width for toolbar button vector icons.
+const ICON_STROKE: i32 = 2;
+/// Key glyph bounding box dimensions inside the PIN Codes button.
+const KEYS_ICON_W: i32 = 28;
+const KEYS_ICON_H: i32 = 24;
+/// Phone glyph dimensions inside the Remote Access toggle.
+const PHONE_W: i32 = 12;
+const PHONE_H: i32 = 20;
+const PHONE_HALF_W: i32 = PHONE_W / HALF;
+const PHONE_HALF_H: i32 = PHONE_H / HALF;
+const PHONE_BAR_START: i32 = 4;
+const PHONE_BAR_END: i32 = 8;
+const PHONE_BAR_Y: i32 = 16;
+const PHONE_SLASH_X: i32 = 12;
+const PHONE_SLASH_Y: i32 = 10;
+/// Key ring radius and shaft offsets for the dual-key PIN Codes icon.
+const KEY_OFFSETS: &[(i32, i32)] = &[(2, 3), (10, 10)];
+const KEY_RING_OFFSET: i32 = 4;
+const KEY_RING_RADIUS: f64 = 4.0;
+const KEY_SHAFT_START: i32 = 8;
+const KEY_SHAFT_END: i32 = 16;
+const KEY_TOOTH_X: i32 = 14;
+const KEY_TOOTH_END: i32 = 7;
 /// The height of one line of text, of a field and of a button.
 const LINE: i32 = 26;
 const FIELD: i32 = 30;
@@ -64,26 +141,30 @@ const LABEL_WIDTH: i32 = 170;
 /// The width of the field beside it.
 const FIELD_WIDTH: i32 = CONTENT_WIDTH - LABEL_WIDTH - GAP;
 /// The width of a button.
-const BUTTON_WIDTH: i32 = 130;
-/// The side of the top row's one control.
-const TOOL_SIZE: i32 = 30;
+const BUTTON_WIDTH: i32 = 120;
 /// The drop area's height while empty, and the pile's height.
 const DROP_HEIGHT: i32 = 96;
 const PILE_HEIGHT: i32 = 132;
 /// The height of one row of the pile.
-const PILE_ROW: i32 = 24;
+const PILE_ROW: i32 = 26;
+/// Width and height of the modal PIN 2 prompt window.
+const PIN_PROMPT_WIDTH: i32 = 340;
+const PIN_PROMPT_HEIGHT: i32 = 156;
 /// The side of one code box, the gap between boxes and between clusters.
 const CODE_BOX_SIZE: i32 = 36;
 const CODE_BOX_SPACING: i32 = 6;
 const CODE_GROUP_GAP: i32 = 14;
-/// The colours: the secondary text, errors, the accent, the boxes.
+/// Colours matching macOS light palette.
+const PRIMARY_TEXT: Color = Color::from_rgb(33, 37, 41);
 const SECONDARY: Color = Color::from_rgb(108, 117, 125);
 const ERROR: Color = Color::from_rgb(200, 30, 30);
-/// The colour of a warning line: orange.
-const WARNING: Color = Color::from_rgb(230, 120, 0);
+const WARNING: Color = Color::from_rgb(224, 123, 0);
 const ACCENT: Color = Color::from_rgb(0, 122, 255);
 const BOX_BORDER: Color = Color::from_rgb(190, 190, 190);
 const BACKGROUND: Color = Color::from_rgb(245, 246, 248);
+const PANEL_BG: Color = Color::from_rgb(252, 252, 253);
+/// Corner radius of rounded panels (`10` on macOS).
+const CORNER_RADIUS: i32 = 10;
 /// The keys that would move a code input's cursor off the end.
 const CURSOR_KEYS: [Key; 8] = [
     Key::Left,
@@ -169,6 +250,16 @@ fn percent_decoded(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Draws a rounded bordered panel background matching macOS `panelOutline`.
+fn draw_rounded_panel(x: i32, y: i32, w: i32, h: i32, border: Color, thick: bool) {
+    draw::set_draw_color(PANEL_BG);
+    draw::draw_rounded_rectf(x, y, w, h, CORNER_RADIUS);
+    draw::set_draw_color(border);
+    draw::set_line_style(draw::LineStyle::Solid, if thick { ICON_STROKE } else { 1 });
+    draw::draw_rounded_rect(x, y, w, h, CORNER_RADIUS);
+    draw::set_line_style(draw::LineStyle::Solid, 0);
 }
 
 /// A text line aligned to the left of its section.
@@ -302,34 +393,63 @@ fn draw_code_boxes(input: &Input, length: usize, group: usize, refused: bool) {
     }
 }
 
-/// Draws the remote-use switch: a phone, struck through while off.
+/// Draws the remote-use switch inside its matching rounded bordered box.
 fn draw_phone(button: &mut ToggleButton) {
     let (x, y, w, h) = (button.x(), button.y(), button.w(), button.h());
+    draw_rounded_panel(x, y, w, h, BOX_BORDER, false);
     let color = if button.value() {
-        Color::Black
+        PRIMARY_TEXT
     } else {
         SECONDARY
     };
     draw::set_draw_color(color);
-    draw::set_line_style(draw::LineStyle::Solid, 2);
-    let (px, py) = (x + w / 2 - 6, y + h / 2 - 10);
-    draw::draw_rect(px, py, 12, 20);
-    draw::draw_line(px + 4, py + 16, px + 8, py + 16);
+    draw::set_line_style(draw::LineStyle::Solid, ICON_STROKE);
+    let (px, py) = (x + w / HALF - PHONE_HALF_W, y + h / HALF - PHONE_HALF_H);
+    draw::draw_rect(px, py, PHONE_W, PHONE_H);
+    draw::draw_line(
+        px + PHONE_BAR_START,
+        py + PHONE_BAR_Y,
+        px + PHONE_BAR_END,
+        py + PHONE_BAR_Y,
+    );
     if !button.value() {
-        draw::draw_line(x + 6, y + h - 6, x + w - 6, y + 6);
+        draw::draw_line(
+            x + PHONE_SLASH_X,
+            y + h - PHONE_SLASH_Y,
+            x + w - PHONE_SLASH_X,
+            y + PHONE_SLASH_Y,
+        );
     }
     draw::set_line_style(draw::LineStyle::Solid, 0);
 }
 
-/// Draws the PIN codes button: two keys, red while a code needs a reset.
+/// Draws the PIN codes button inside its matching rounded bordered box:
+/// two keys tinted red (critical), orange (initial PIN 2 warning), or primary.
 fn draw_keys(button: &mut Button) {
-    let (x, y) = (button.x(), button.y());
+    let (x, y, w, h) = (button.x(), button.y(), button.w(), button.h());
+    draw_rounded_panel(x, y, w, h, BOX_BORDER, false);
     draw::set_draw_color(button.label_color());
-    draw::set_line_style(draw::LineStyle::Solid, 2);
-    for (dx, dy) in [(5, 7), (13, 13)] {
-        draw::draw_circle(f64::from(x + dx + 4), f64::from(y + dy + 4), 4.0);
-        draw::draw_line(x + dx + 8, y + dy + 4, x + dx + 15, y + dy + 4);
-        draw::draw_line(x + dx + 13, y + dy + 4, x + dx + 13, y + dy + 7);
+    draw::set_line_style(draw::LineStyle::Solid, ICON_STROKE);
+    let ox = x + (w - KEYS_ICON_W) / HALF;
+    let oy = y + (h - KEYS_ICON_H) / HALF;
+    for (dx, dy) in KEY_OFFSETS {
+        draw::draw_circle(
+            f64::from(ox + dx + KEY_RING_OFFSET),
+            f64::from(oy + dy + KEY_RING_OFFSET),
+            KEY_RING_RADIUS,
+        );
+        draw::draw_line(
+            ox + dx + KEY_SHAFT_START,
+            oy + dy + KEY_RING_OFFSET,
+            ox + dx + KEY_SHAFT_END,
+            oy + dy + KEY_RING_OFFSET,
+        );
+        draw::draw_line(
+            ox + dx + KEY_TOOTH_X,
+            oy + dy + KEY_RING_OFFSET,
+            ox + dx + KEY_TOOTH_X,
+            oy + dy + KEY_TOOTH_END,
+        );
     }
     draw::set_line_style(draw::LineStyle::Solid, 0);
 }
@@ -341,6 +461,14 @@ struct ActivationFields {
     heading: Frame,
     inputs: [SecretInput; 5],
     button: Button,
+}
+
+/// Modal PIN 2 prompt shown when signing with a local card.
+#[derive(Clone)]
+struct Pin2Prompt {
+    window: Window,
+    input: SecretInput,
+    sign_button: Button,
 }
 
 /// The PIN codes window.
@@ -366,9 +494,13 @@ struct PinCodes {
 struct Widgets {
     window: Window,
     column: Flex,
+    status_row: Group,
+    status_box: Group,
+    identity: Frame,
+    status_ok: Button,
     remote_switch: ToggleButton,
     pin_codes_button: Button,
-    identity: Frame,
+    pin2_notice: Group,
     prompt: Group,
     pairing_input: Input,
     pairing_refused: Rc<RefCell<bool>>,
@@ -377,18 +509,16 @@ struct Widgets {
     can_refused: Rc<RefCell<bool>>,
     activation: ActivationFields,
     drop_area: Group,
+    drag_targeted: Rc<RefCell<bool>>,
     invitation: Group,
     pile: Group,
     pile_rows: Pack,
-    method: Group,
-    separately: RadioRoundButton,
-    package: RadioRoundButton,
-    pin2: Group,
-    pin2_input: SecretInput,
+    format_row: Group,
+    format_pdf: RadioButton,
+    format_asice: RadioButton,
     action: Group,
     sign: Button,
-    result: Frame,
-    error: Frame,
+    pin2_prompt: Pin2Prompt,
     pin_codes: PinCodes,
 }
 
@@ -426,8 +556,8 @@ impl FltkDriver {
     /// Create a new FLTK driver and its state notification callback.
     pub fn create() -> (Self, StateChangeCallback) {
         let app = app::App::default().with_scheme(Scheme::Gtk);
-        app::set_background_color(245, 246, 248);
-        app::set_foreground_color(33, 37, 41);
+        app::set_background_color(BG_R, BG_G, BG_B);
+        app::set_foreground_color(FG_R, FG_G, FG_B);
         let (state_tx, state_rx) = app::channel::<UiState>();
         let on_state_change = Box::new(move |state: &UiState| {
             state_tx.send(state.clone());
@@ -451,28 +581,86 @@ impl FltkDriver {
         column.set_margin(MARGIN);
         column.set_pad(GAP);
 
-        // The top row: the one control at its right.
-        let top = section(TOOL_SIZE);
+        // Top status row matching macOS `StatusView+Identity.swift`:
+        // rounded bordered status/identity box on the left, 4 px gap,
+        // matching rounded PIN Codes or Remote Access box on the right.
+        let status_row = section(STATUS_ROW_HEIGHT);
+        let box_with_tool_w = CONTENT_WIDTH - TOOL_BOX_WIDTH - IDENTITY_KEY_GAP;
+        let mut status_box = Group::new(0, 0, box_with_tool_w, STATUS_ROW_HEIGHT, None);
+        status_box.set_frame(FrameType::NoBox);
+        status_box.draw(|group| {
+            draw_rounded_panel(
+                group.x(),
+                group.y(),
+                group.w(),
+                group.h(),
+                BOX_BORDER,
+                false,
+            );
+            group.draw_children();
+        });
+        let mut identity = Frame::new(
+            PANEL_PAD,
+            0,
+            box_with_tool_w - PANEL_PAD_BOTH - OK_BUTTON_WIDTH,
+            STATUS_ROW_HEIGHT,
+            None,
+        );
+        identity.set_align(Align::Left | Align::Inside | Align::Wrap);
+        identity.set_label_size(STATUS_FONT_SIZE);
+        let mut status_ok = Button::new(
+            box_with_tool_w - OK_BUTTON_WIDTH - INSET,
+            (STATUS_ROW_HEIGHT - OK_BUTTON_HEIGHT) / HALF,
+            OK_BUTTON_WIDTH,
+            OK_BUTTON_HEIGHT,
+            None,
+        );
+        status_ok.set_label(window::OK);
+        status_ok.hide();
+        status_box.end();
+
+        let tool_x = CONTENT_WIDTH - TOOL_BOX_WIDTH;
         let mut remote_switch =
-            ToggleButton::new(CONTENT_WIDTH - TOOL_SIZE, 0, TOOL_SIZE, TOOL_SIZE, None);
-        remote_switch.set_frame(FrameType::FlatBox);
+            ToggleButton::new(tool_x, 0, TOOL_BOX_WIDTH, STATUS_ROW_HEIGHT, None);
+        remote_switch.set_frame(FrameType::NoBox);
         remote_switch.set_tooltip(window::REMOTE_ACCESS);
         remote_switch.clear_visible_focus();
         remote_switch.draw(draw_phone);
-        let mut pin_codes_button =
-            Button::new(CONTENT_WIDTH - TOOL_SIZE, 0, TOOL_SIZE, TOOL_SIZE, None);
-        pin_codes_button.set_frame(FrameType::FlatBox);
+        let mut pin_codes_button = Button::new(tool_x, 0, TOOL_BOX_WIDTH, STATUS_ROW_HEIGHT, None);
+        pin_codes_button.set_frame(FrameType::NoBox);
         pin_codes_button.set_tooltip(window::PIN_CODES);
         pin_codes_button.clear_visible_focus();
         pin_codes_button.draw(draw_keys);
         pin_codes_button.hide();
-        top.end();
-        column.fixed(&top, TOOL_SIZE);
+        status_row.end();
+        column.fixed(&status_row, STATUS_ROW_HEIGHT);
 
-        let mut identity = Frame::new(0, 0, CONTENT_WIDTH, LINE, None);
-        identity.set_align(Align::Left | Align::Inside | Align::Wrap);
-        identity.set_label_size(16);
-        column.fixed(&identity, LINE);
+        // EstEID 2025 unchanged initial PIN 2 notice box (`pin2ChangeNotice` on macOS).
+        let mut pin2_notice = section(DROP_HEIGHT);
+        pin2_notice.draw(|group| {
+            draw_rounded_panel(
+                group.x(),
+                group.y(),
+                group.w(),
+                group.h(),
+                BOX_BORDER,
+                false,
+            );
+            group.draw_children();
+        });
+        let mut pin2_notice_text = Frame::new(
+            PANEL_PAD,
+            PANEL_PAD,
+            CONTENT_WIDTH - PANEL_PAD_BOTH,
+            DROP_HEIGHT - PANEL_PAD_BOTH,
+            None,
+        );
+        pin2_notice_text.set_label(window::CHANGE_PIN2_BEFORE_SIGNING);
+        pin2_notice_text.set_label_color(WARNING);
+        pin2_notice_text.set_align(Align::Center | Align::Inside | Align::Wrap);
+        pin2_notice.end();
+        pin2_notice.hide();
+        column.fixed(&pin2_notice, DROP_HEIGHT);
 
         // The pairing prompt.
         let prompt = section(LINE * 2 + GAP + CODE_BOX_SIZE);
@@ -526,74 +714,109 @@ impl FltkDriver {
             button: activate,
         };
 
-        // The drop area: the invitation, or the pile and its footer.
-        let mut drop_area = section(PILE_HEIGHT + FIELD);
-        drop_area.set_frame(FrameType::BorderBox);
+        // The drop area: rounded bordered panel matching macOS `StatusDocumentSection`.
+        let drag_targeted = Rc::new(RefCell::new(false));
+        let mut drop_area = section(PILE_HEIGHT + FIELD + INSET);
+        let targeted_draw = Rc::clone(&drag_targeted);
+        drop_area.draw(move |group| {
+            let targeted = *targeted_draw.borrow();
+            draw_rounded_panel(
+                group.x(),
+                group.y(),
+                group.w(),
+                group.h(),
+                if targeted { ACCENT } else { BOX_BORDER },
+                targeted,
+            );
+            group.draw_children();
+        });
         let invitation = Group::new(0, 0, CONTENT_WIDTH, DROP_HEIGHT, None);
-        let mut invitation_text = Frame::new(0, 16, CONTENT_WIDTH, LINE, None);
+        let mut invitation_text = Frame::new(
+            PANEL_PAD,
+            INVITATION_TOP,
+            CONTENT_WIDTH - PANEL_PAD_BOTH,
+            LINE,
+            None,
+        );
         invitation_text.set_label(window::DROP_INVITATION);
         invitation_text.set_label_color(SECONDARY);
         let mut choose = Button::new(
-            (CONTENT_WIDTH - BUTTON_WIDTH) / 2,
-            16 + LINE + 4,
+            (CONTENT_WIDTH - BUTTON_WIDTH) / HALF,
+            INVITATION_TOP + LINE + TIGHT_GAP,
             BUTTON_WIDTH,
             LINE,
             None,
         );
         choose.set_label(window::CHOOSE);
-        choose.set_frame(FrameType::FlatBox);
+        choose.set_frame(FrameType::NoBox);
         choose.set_label_color(ACCENT);
         invitation.end();
-        let pile = Group::new(0, 0, CONTENT_WIDTH, PILE_HEIGHT + FIELD, None);
-        let mut scroll = Scroll::new(2, 2, CONTENT_WIDTH - 4, PILE_HEIGHT - 4, None);
+        let pile = Group::new(0, 0, CONTENT_WIDTH, PILE_HEIGHT + FIELD + INSET, None);
+        let mut scroll = Scroll::new(
+            INSET,
+            INSET,
+            CONTENT_WIDTH - INSET * HALF,
+            PILE_HEIGHT - INSET,
+            None,
+        );
         scroll.set_type(ScrollType::Vertical);
-        let mut pile_rows = Pack::new(2, 2, CONTENT_WIDTH - 24, PILE_HEIGHT - 4, None);
+        let mut pile_rows = Pack::new(
+            INSET,
+            INSET,
+            CONTENT_WIDTH - PILE_SCROLL_INSET,
+            PILE_HEIGHT - INSET,
+            None,
+        );
         pile_rows.set_type(PackType::Vertical);
         pile_rows.end();
         scroll.end();
-        let mut add = Button::new(CONTENT_WIDTH - 180, PILE_HEIGHT, 80, LINE, None);
+        let mut add = Button::new(
+            CONTENT_WIDTH - PILE_ADD_OFFSET,
+            PILE_HEIGHT + PILE_FOOTER_GAP,
+            PILE_LINK_WIDTH,
+            LINE,
+            None,
+        );
         add.set_label(window::ADD);
-        add.set_frame(FrameType::FlatBox);
+        add.set_frame(FrameType::NoBox);
         add.set_label_color(ACCENT);
-        let mut clear = Button::new(CONTENT_WIDTH - 90, PILE_HEIGHT, 80, LINE, None);
+        let mut clear = Button::new(
+            CONTENT_WIDTH - PILE_CLEAR_OFFSET,
+            PILE_HEIGHT + PILE_FOOTER_GAP,
+            PILE_LINK_WIDTH,
+            LINE,
+            None,
+        );
         clear.set_label(window::CLEAR);
-        clear.set_frame(FrameType::FlatBox);
+        clear.set_frame(FrameType::NoBox);
         clear.set_label_color(ACCENT);
         pile.end();
         drop_area.end();
         column.fixed(&drop_area, DROP_HEIGHT);
 
-        // The signing controls.
-        let method = section(FIELD);
-        line_frame(0, 0, LABEL_WIDTH, FIELD, window::SIGNING_METHOD);
-        let mut separately = RadioRoundButton::new(LABEL_WIDTH + GAP, 0, 160, FIELD, None);
-        separately.set_label(window::SEPARATELY);
-        let mut package = RadioRoundButton::new(LABEL_WIDTH + GAP + 170, 0, 160, FIELD, None);
-        package.set_label(window::AS_A_PACKAGE);
-        method.end();
-        column.fixed(&method, FIELD);
-        let pin2 = section(FIELD);
-        let (_, mut pin2_input) = pin_row(0, window::PIN_2);
-        pin2.end();
-        column.fixed(&pin2, FIELD);
+        // Signature format row (`PDF` | `ASiC-E`), shown only when all queued files are PDFs.
+        let format_row = section(FIELD);
+        let mut format_pdf = RadioButton::new(0, 0, FORMAT_BUTTON_WIDTH, FIELD, None);
+        format_pdf.set_label(window::FORMAT_PDF);
+        let mut format_asice =
+            RadioButton::new(FORMAT_BUTTON_WIDTH, 0, FORMAT_BUTTON_WIDTH, FIELD, None);
+        format_asice.set_label(window::FORMAT_ASICE);
+        format_row.end();
+        column.fixed(&format_row, FIELD);
+
+        // Centered action bar (`Sign…`, matching macOS `StatusActionBar`).
         let action = section(FIELD);
-        let mut sign = primary_button(CONTENT_WIDTH - BUTTON_WIDTH, 0, window::SIGN);
+        let mut sign = primary_button((CONTENT_WIDTH - BUTTON_WIDTH) / HALF, 0, window::SIGN);
         action.end();
         column.fixed(&action, FIELD);
 
-        let mut result = Frame::new(0, 0, CONTENT_WIDTH, LINE * 2, None);
-        result.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
-        column.fixed(&result, LINE * 2);
-        let mut error = Frame::new(0, 0, CONTENT_WIDTH, LINE * 2, None);
-        error.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
-        error.set_label_color(ERROR);
-        column.fixed(&error, LINE * 2);
         // The rest of the window stays empty below the content.
         Frame::default();
         column.end();
         window.end();
         window.make_resizable(true);
 
+        let pin2_prompt = build_pin2_prompt(controller);
         let pin_codes = build_pin_codes();
 
         // Callbacks.
@@ -606,6 +829,10 @@ impl FltkDriver {
         {
             let mut pin_window = pin_codes.window.clone();
             pin_codes_button.set_callback(move |_| pin_window.show());
+        }
+        {
+            let c = Arc::clone(controller);
+            status_ok.set_callback(move |_| c.handle_intent(UserIntent::AcknowledgeStatus));
         }
         {
             let c = Arc::clone(controller);
@@ -712,9 +939,26 @@ impl FltkDriver {
         }
         {
             let c = Arc::clone(controller);
-            drop_area.handle(move |_, event| match event {
-                Event::DndEnter | Event::DndDrag | Event::DndLeave | Event::DndRelease => true,
+            let targeted = Rc::clone(&drag_targeted);
+            drop_area.handle(move |group, event| match event {
+                Event::DndEnter | Event::DndDrag => {
+                    *targeted.borrow_mut() = true;
+                    group.redraw();
+                    true
+                }
+                Event::DndLeave => {
+                    *targeted.borrow_mut() = false;
+                    group.redraw();
+                    true
+                }
+                Event::DndRelease => {
+                    *targeted.borrow_mut() = false;
+                    group.redraw();
+                    true
+                }
                 Event::Paste => {
+                    *targeted.borrow_mut() = false;
+                    group.redraw();
                     let paths = dropped_paths(&app::event_text());
                     if !paths.is_empty() {
                         c.handle_intent(UserIntent::AddDocuments(paths));
@@ -725,40 +969,29 @@ impl FltkDriver {
             });
         }
         for (button, format) in [
-            (&mut separately, SignFormat::Pades),
-            (&mut package, SignFormat::AsicE),
+            (&mut format_pdf, SignFormat::Pades),
+            (&mut format_asice, SignFormat::AsicE),
         ] {
             let c = Arc::clone(controller);
             button.set_callback(move |_| c.handle_intent(UserIntent::SetSignFormat(format)));
         }
         {
             let memory = Rc::clone(&self.memory);
-            let mut button = sign.clone();
-            pin2_input.set_callback(move |input| {
-                keep_pin_digits(input);
-                set_active(
-                    &mut button,
-                    window::can_sign(&memory.borrow().last, &input.value()),
-                );
-            });
-        }
-        {
-            let memory = Rc::clone(&self.memory);
-            let mut pin = pin2_input.clone();
+            let mut prompt = pin2_prompt.clone();
             let c = Arc::clone(controller);
             sign.set_callback(move |_| {
-                let typed = pin.value();
-                pin.set_value("");
                 let state = memory.borrow().last.clone();
-                if !window::can_sign(&state, &typed) {
+                if !window::can_sign(&state) {
                     return;
                 }
                 if state.phone_signs() {
-                    // PIN 2 for the phone's card is typed on the phone.
                     c.handle_intent(UserIntent::SignDocuments { pin2: None });
-                } else if let Some(pin2) = to_pin_bytes(&typed) {
-                    c.handle_intent(UserIntent::SignDocuments { pin2: Some(pin2) });
+                    return;
                 }
+                prompt.input.set_value("");
+                set_active(&mut prompt.sign_button, false);
+                prompt.window.show();
+                let _ = prompt.input.take_focus();
             });
         }
         wire_pin_codes(&pin_codes, controller, &self.memory);
@@ -766,9 +999,13 @@ impl FltkDriver {
         self.widgets = Some(Widgets {
             window,
             column,
+            status_row,
+            status_box,
+            identity,
+            status_ok,
             remote_switch,
             pin_codes_button,
-            identity,
+            pin2_notice,
             prompt,
             pairing_input,
             pairing_refused,
@@ -777,18 +1014,16 @@ impl FltkDriver {
             can_refused,
             activation,
             drop_area,
+            drag_targeted,
             invitation,
             pile,
             pile_rows,
-            method,
-            separately,
-            package,
-            pin2,
-            pin2_input,
+            format_row,
+            format_pdf,
+            format_asice,
             action,
             sign,
-            result,
-            error,
+            pin2_prompt,
             pin_codes,
         });
     }
@@ -802,15 +1037,26 @@ impl FltkDriver {
                 || document.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            let row = Group::new(0, 0, CONTENT_WIDTH - 24, PILE_ROW, None);
-            let mut name = Frame::new(4, 0, CONTENT_WIDTH - 24 - PILE_ROW - 8, PILE_ROW, None);
+            let row = Group::new(0, 0, CONTENT_WIDTH - PILE_SCROLL_INSET, PILE_ROW, None);
+            let mut name = Frame::new(
+                TIGHT_GAP,
+                0,
+                CONTENT_WIDTH - PILE_SCROLL_INSET - PILE_ROW - INSET,
+                PILE_ROW,
+                None,
+            );
             name.set_label(&file_name);
             name.set_align(Align::Left | Align::Inside | Align::Clip);
             name.set_tooltip(&document.display().to_string());
-            let mut remove =
-                Button::new(CONTENT_WIDTH - 24 - PILE_ROW, 0, PILE_ROW, PILE_ROW, None);
+            let mut remove = Button::new(
+                CONTENT_WIDTH - PILE_SCROLL_INSET - PILE_ROW,
+                0,
+                PILE_ROW,
+                PILE_ROW,
+                None,
+            );
             remove.set_label("@1+");
-            remove.set_frame(FrameType::FlatBox);
+            remove.set_frame(FrameType::NoBox);
             remove.set_label_color(SECONDARY);
             remove.set_tooltip(&window::remove_document(&file_name));
             let c = Arc::clone(controller);
@@ -821,6 +1067,106 @@ impl FltkDriver {
         widgets.pile_rows.end();
         Group::set_current(None::<&Group>);
         widgets.pile_rows.redraw();
+    }
+}
+
+fn build_pin2_prompt(controller: &Arc<RefineIdController>) -> Pin2Prompt {
+    let mut window = Window::default()
+        .with_size(PIN_PROMPT_WIDTH, PIN_PROMPT_HEIGHT)
+        .with_label(window::ENTER_PIN2_PROMPT);
+    window.make_modal(true);
+
+    let mut heading = line_frame(
+        MARGIN,
+        MARGIN,
+        PIN_PROMPT_WIDTH - HALF * MARGIN,
+        LINE,
+        window::ENTER_PIN2_PROMPT,
+    );
+    heading.set_label_font(Font::HelveticaBold);
+
+    let mut input = SecretInput::new(
+        MARGIN,
+        MARGIN + LINE + GAP,
+        PIN_PROMPT_WIDTH - HALF * MARGIN,
+        FIELD,
+        None,
+    );
+    input.set_maximum_size(i32::try_from(PinBytes::MAX_LENGTH).unwrap_or(i32::MAX));
+    input.set_trigger(CallbackTrigger::Changed);
+
+    let button_y = MARGIN + LINE + GAP + FIELD + PROMPT_BUTTON_GAP;
+    let mut cancel_button = Button::new(
+        PIN_PROMPT_WIDTH - MARGIN - HALF * PROMPT_BUTTON_WIDTH - GAP,
+        button_y,
+        PROMPT_BUTTON_WIDTH,
+        FIELD,
+        None,
+    );
+    cancel_button.set_label(window::CANCEL);
+    let mut sign_button = Button::new(
+        PIN_PROMPT_WIDTH - MARGIN - PROMPT_BUTTON_WIDTH,
+        button_y,
+        PROMPT_BUTTON_WIDTH,
+        FIELD,
+        None,
+    );
+    sign_button.set_label(window::SIGN_CONFIRM);
+    sign_button.set_color(ACCENT);
+    sign_button.set_label_color(Color::White);
+    sign_button.set_label_font(Font::HelveticaBold);
+    set_active(&mut sign_button, false);
+    window.end();
+
+    {
+        let mut btn = sign_button.clone();
+        input.set_callback(move |field| {
+            keep_pin_digits(field);
+            set_active(&mut btn, window::pin2_entry_complete(&field.value()));
+        });
+    }
+    {
+        let mut win = window.clone();
+        let mut field = input.clone();
+        let mut btn = sign_button.clone();
+        cancel_button.set_callback(move |_| {
+            field.set_value("");
+            set_active(&mut btn, false);
+            win.hide();
+        });
+    }
+    {
+        let mut win = window.clone();
+        let mut field = input.clone();
+        let mut btn = sign_button.clone();
+        let c = Arc::clone(controller);
+        sign_button.set_callback(move |_| {
+            let typed = field.value();
+            if !window::pin2_entry_complete(&typed) {
+                return;
+            }
+            field.set_value("");
+            set_active(&mut btn, false);
+            win.hide();
+            if let Some(pin2) = to_pin_bytes(&typed) {
+                c.handle_intent(UserIntent::SignDocuments { pin2: Some(pin2) });
+            }
+        });
+    }
+    {
+        let mut field = input.clone();
+        let mut btn = sign_button.clone();
+        window.set_callback(move |win| {
+            field.set_value("");
+            set_active(&mut btn, false);
+            win.hide();
+        });
+    }
+
+    Pin2Prompt {
+        window,
+        input,
+        sign_button,
     }
 }
 
@@ -1005,14 +1351,45 @@ impl UiDriver for FltkDriver {
         let line = IdentityLine::derive(state);
         let content = WindowContent::derive(state);
         let entered = memory.content.replace(content) != Some(content);
+        let pile = !state.pdf_documents.is_empty();
+        let signing_in_flight = state.busy && pile;
 
-        // The top row's one control.
+        if !window::can_sign(state) {
+            widgets.pin2_prompt.input.set_value("");
+            widgets.pin2_prompt.window.hide();
+        }
+
+        // Top status row: status box + right-side PIN Codes / remote box.
         let opens_pin_codes = window::toolbar_opens_pin_codes(state);
-        set_shown(&mut widgets.pin_codes_button, opens_pin_codes);
+        let switches_remote = window::toolbar_switches_remote_use(state);
+        let replaced = matches!(
+            content,
+            WindowContent::CardAccessNumber(_) | WindowContent::Activation
+        );
+        let has_error = !state.status_message.is_empty();
+        let sign_result = state.sign_result.clone().unwrap_or_default();
+        let has_result = !sign_result.is_empty();
+        let show_status_message = signing_in_flight || has_error || has_result;
+        let identity_text = line.text();
+        let show_status_row = !replaced && (show_status_message || !identity_text.is_empty());
+        set_shown(&mut widgets.status_row, show_status_row);
+
+        let show_right_tool = !show_status_message && (opens_pin_codes || switches_remote);
+        set_shown(
+            &mut widgets.pin_codes_button,
+            opens_pin_codes && !show_status_message,
+        );
         set_shown(
             &mut widgets.remote_switch,
-            window::toolbar_switches_remote_use(state),
+            switches_remote && !show_status_message,
         );
+        let status_box_w = if show_right_tool {
+            CONTENT_WIDTH - TOOL_BOX_WIDTH - IDENTITY_KEY_GAP
+        } else {
+            CONTENT_WIDTH
+        };
+        widgets.status_box.set_size(status_box_w, STATUS_ROW_HEIGHT);
+
         widgets.remote_switch.set_value(state.remote_use);
         widgets.remote_switch.set_tooltip(&format!(
             "{}: {}",
@@ -1026,28 +1403,56 @@ impl UiDriver for FltkDriver {
         let recovery = Recovery::derive(state);
         widgets
             .pin_codes_button
-            .set_label_color(if recovery.is_some() { ERROR } else { SECONDARY });
-        widgets.pin_codes_button.set_tooltip(if recovery.is_some() {
-            window::PIN_NEEDS_RESET
-        } else {
+            .set_label_color(match window::pin_codes_button_tone(state) {
+                PinCodesButtonTone::Critical => ERROR,
+                PinCodesButtonTone::Warning => WARNING,
+                PinCodesButtonTone::Normal => PRIMARY_TEXT,
+            });
+        let desc = window::pin_codes_button_description(state);
+        widgets.pin_codes_button.set_tooltip(if desc.is_empty() {
             window::PIN_CODES
+        } else {
+            desc
         });
 
-        // The identity line.
-        let replaced = matches!(
-            content,
-            WindowContent::CardAccessNumber(_) | WindowContent::Activation
+        let show_ok = !signing_in_flight && (has_error || has_result);
+        set_shown(&mut widgets.status_ok, show_ok);
+        widgets.status_ok.set_pos(
+            widgets.status_box.x() + status_box_w - OK_BUTTON_WIDTH - INSET,
+            widgets.status_box.y() + (STATUS_ROW_HEIGHT - OK_BUTTON_HEIGHT) / HALF,
         );
-        let text = line.text();
-        widgets.identity.set_label(&text);
-        widgets.identity.set_label_color(if line.is_warning() {
-            WARNING
-        } else if line.is_holder() {
-            Color::Black
+        let text_w = if show_ok {
+            status_box_w - STATUS_TEXT_OK_INSET - OK_BUTTON_WIDTH
         } else {
-            SECONDARY
-        });
-        set_shown(&mut widgets.identity, !replaced && !text.is_empty());
+            status_box_w - PANEL_PAD_BOTH
+        };
+        widgets.identity.set_size(text_w, STATUS_ROW_HEIGHT);
+
+        if signing_in_flight {
+            widgets.identity.set_label(window::SIGNING_DOCUMENT);
+            widgets.identity.set_label_color(PRIMARY_TEXT);
+        } else if has_error {
+            widgets.identity.set_label(&state.status_message);
+            widgets.identity.set_label_color(ERROR);
+        } else if has_result {
+            widgets.identity.set_label(&sign_result);
+            widgets.identity.set_label_color(PRIMARY_TEXT);
+        } else {
+            widgets.identity.set_label(&identity_text);
+            widgets.identity.set_label_color(if line.is_warning() {
+                WARNING
+            } else if line.is_holder() {
+                PRIMARY_TEXT
+            } else {
+                SECONDARY
+            });
+        }
+
+        // EstEID 2025 unchanged initial PIN 2 notice box.
+        set_shown(
+            &mut widgets.pin2_notice,
+            content == WindowContent::Pin2ChangeRequired && !show_status_message,
+        );
 
         // The pairing prompt.
         set_shown(&mut widgets.prompt, content == WindowContent::PairingPrompt);
@@ -1100,14 +1505,16 @@ impl UiDriver for FltkDriver {
 
         // The documents.
         let documents = content == WindowContent::Documents;
-        let pile = !state.pdf_documents.is_empty();
+        if !documents {
+            *widgets.drag_targeted.borrow_mut() = false;
+        }
         set_shown(&mut widgets.drop_area, documents);
         set_shown(&mut widgets.invitation, !pile);
         set_shown(&mut widgets.pile, pile);
         widgets.column.fixed(
             &widgets.drop_area,
             if pile {
-                PILE_HEIGHT + FIELD
+                PILE_HEIGHT + FIELD + INSET
             } else {
                 DROP_HEIGHT
             },
@@ -1117,29 +1524,17 @@ impl UiDriver for FltkDriver {
             Self::rebuild_pile(widgets, controller, &state.pdf_documents);
         }
         let signing = documents && pile;
-        set_shown(&mut widgets.method, signing);
-        let every_one_a_pdf = SignFormat::shared(&state.pdf_documents) == SignFormat::Pades;
-        set_active(&mut widgets.separately, every_one_a_pdf);
-        set_active(&mut widgets.package, every_one_a_pdf);
+        let every_one_a_pdf =
+            signing && SignFormat::shared(&state.pdf_documents) == SignFormat::Pades;
+        set_shown(&mut widgets.format_row, every_one_a_pdf);
         widgets
-            .separately
+            .format_pdf
             .set_value(state.sign_format == SignFormat::Pades);
         widgets
-            .package
+            .format_asice
             .set_value(state.sign_format == SignFormat::AsicE);
-        set_shown(&mut widgets.pin2, signing && window::asks_pin2_here(state));
         set_shown(&mut widgets.action, signing);
-        set_active(
-            &mut widgets.sign,
-            window::can_sign(state, &widgets.pin2_input.value()),
-        );
-
-        // The outcome of the last action.
-        let result = state.sign_result.clone().unwrap_or_default();
-        widgets.result.set_label(&result);
-        set_shown(&mut widgets.result, documents && !result.is_empty());
-        widgets.error.set_label(&state.status_message);
-        set_shown(&mut widgets.error, !state.status_message.is_empty());
+        set_active(&mut widgets.sign, window::can_sign(state));
 
         // The PIN codes window.
         let pin = &mut widgets.pin_codes;
@@ -1151,7 +1546,7 @@ impl UiDriver for FltkDriver {
                 frame.set_label_color(if recovery == Some(Recovery::UseOtherSoftware) {
                     ERROR
                 } else {
-                    Color::Black
+                    PRIMARY_TEXT
                 });
                 set_shown(frame, !text.is_empty());
             }
@@ -1161,8 +1556,12 @@ impl UiDriver for FltkDriver {
             }
             set_shown(&mut pin.tasks, !tasks.is_empty());
             set_shown(&mut pin.form, !tasks.is_empty());
-            if !tasks.contains(&pin.task.borrow()) {
-                show_pin_task(pin, Recovery::initial_task(recovery), state);
+            let preferred =
+                Recovery::initial_task(recovery, state.pin2_requires_change_before_signing);
+            let auto_opening =
+                window::opens_pin_codes_automatically(state) && !memory.opened_for_card;
+            if !tasks.contains(&pin.task.borrow()) || auto_opening {
+                show_pin_task(pin, preferred, state);
             }
             let task = *pin.task.borrow();
             for (input, limit) in pin.inputs.iter_mut().zip(task.field_limits(state)) {
@@ -1181,11 +1580,7 @@ impl UiDriver for FltkDriver {
                 let width = i32::try_from(entry.text.len()).unwrap_or(0) * 8;
                 let mut text = Frame::new(0, 0, width, LINE, None);
                 text.set_label(&entry.text);
-                text.set_label_color(if entry.below_floor {
-                    ERROR
-                } else {
-                    Color::Black
-                });
+                text.set_label_color(if entry.below_floor { ERROR } else { WARNING });
             }
             pin.attempts_text.end();
             Group::set_current(None::<&Group>);
@@ -1193,7 +1588,7 @@ impl UiDriver for FltkDriver {
             pin.error.set_label(&state.status_message);
             pin.column.layout();
             pin.window.redraw();
-            if recovery.is_some() && !memory.opened_for_card {
+            if auto_opening {
                 memory.opened_for_card = true;
                 pin.window.show();
             }

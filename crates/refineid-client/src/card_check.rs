@@ -201,6 +201,23 @@ pub struct CardCheckReport {
     pub emrtd_error: Option<String>,
 }
 
+impl CardCheckReport {
+    /// Whether this card requires changing its initial Signature PIN 2 before
+    /// document signing is allowed (EstEID 2025 `DF 2F == 00`), while PIN 2
+    /// is not already blocked or exhausted.
+    #[must_use]
+    pub const fn pin2_requires_change_before_signing(&self) -> bool {
+        let pin2_blocked = matches!(self.pin2, Some(PinStatus::Locked))
+            || matches!(
+                self.pin2,
+                Some(PinStatus::Remaining(retries)) if retries.is_exhausted()
+            );
+        matches!(self.pin_reference_scheme, PinReferenceScheme::Estonian)
+            && matches!(self.pin2_changed, Some(false))
+            && !pin2_blocked
+    }
+}
+
 /// One certificate slot's worth of output.
 #[derive(Debug, Clone)]
 pub struct CertReport {
@@ -655,14 +672,10 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
     let pin1 = transport
         .pin_status_with_scheme(PinSlot::Pin1, pin_reference_scheme)
         .ok();
-    let pin2 = (pin_reference_scheme != PinReferenceScheme::Estonian)
-        .then(|| {
-            transport
-                .pin_status_with_scheme(PinSlot::Pin2, pin_reference_scheme)
-                .ok()
-        })
-        .flatten();
-    let puk = (!secure_channel)
+    let pin2 = transport
+        .pin_status_with_scheme(PinSlot::Pin2, pin_reference_scheme)
+        .ok();
+    let puk = (!secure_channel || pin_reference_scheme == PinReferenceScheme::Estonian)
         .then(|| transport.puk_status_with_scheme(pin_reference_scheme).ok())
         .flatten();
     let supports_fineid_pin_container = pin_reference_scheme == PinReferenceScheme::Citizen;
@@ -675,18 +688,28 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
     let puk_policy = (!secure_channel && supports_fineid_pin_container)
         .then(|| transport.puk_policy_counters().ok().flatten())
         .flatten();
-    // PIN-changed flag probes (FINEID S1 v4.2 §3.15.2; counter-safe GET
-    // DATA on the citizen PIN container). Only citizen FINEID cards
-    // expose this container; organizational and Estonian eID cards do
-    // not, so querying them under citizen references yields unrelated
-    // or error responses.
+    // PIN-changed flag probes (FINEID S1 v4.2 §3.15.2; EstEID 2025
+    // GED24035_015 §8.3.4; counter-safe GET DATA on the PIN container).
+    // EstEID 2025 reads GET DATA inside the eID CIA application without
+    // touching DF.5016, so it works over PACE contactless channels as well.
     let pin1_changed = supports_fineid_pin_container
-        .then(|| transport.pin_changed_flag(PinSlot::Pin1).ok().flatten())
+        .then(|| {
+            transport
+                .pin_changed_flag_with_scheme(PinSlot::Pin1, pin_reference_scheme)
+                .ok()
+                .flatten()
+        })
         .flatten();
-    let pin2_changed = (!secure_channel && supports_fineid_pin_container)
-        .then(|| transport.pin_changed_flag(PinSlot::Pin2).ok().flatten())
+    let pin2_changed = (pin_reference_scheme == PinReferenceScheme::Estonian
+        || (!secure_channel && supports_fineid_pin_container))
+        .then(|| {
+            transport
+                .pin_changed_flag_with_scheme(PinSlot::Pin2, pin_reference_scheme)
+                .ok()
+                .flatten()
+        })
         .flatten();
-    if secure_channel {
+    if secure_channel && pin_reference_scheme != PinReferenceScheme::Estonian {
         eprintln!(
             "note: PUK and DF.5016-only policy counters not probed because \
              that query can end the PACE channel (contactless)"
@@ -742,10 +765,10 @@ fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
             }
         }
     }
-    if !secure_channel
-        && !slot_ders
-            .iter()
-            .any(|entry| entry.slot == CertSlot::Authentication)
+    let mut estonian_discovered = false;
+    if !slot_ders
+        .iter()
+        .any(|entry| entry.slot == CertSlot::Authentication)
         && let Ok(profile) = transport.discover_estonian_authentication_profile()
         && let Ok(der) = transport.read_certificate_at(profile.auth_cert_path())
     {
@@ -755,6 +778,24 @@ fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
         let discovered_fid = Some(*profile.auth_cert_path().file().as_bytes());
         slot_ders.push(SlotDer {
             slot: CertSlot::Authentication,
+            discovered_fid,
+            der,
+        });
+        estonian_discovered = true;
+    }
+    if (!secure_channel || estonian_discovered)
+        && !slot_ders
+            .iter()
+            .any(|entry| entry.slot == CertSlot::Signature)
+        && let Ok(profile) = transport.discover_estonian_qualified_signature_profile()
+        && let Ok(der) = transport.read_certificate_at(profile.sign_cert_path())
+    {
+        transport
+            .select_core_application(profile.application_aid())
+            .map_err(|e| CardCheckError::CertRead(e.to_string()))?;
+        let discovered_fid = Some(*profile.sign_cert_path().file().as_bytes());
+        slot_ders.push(SlotDer {
+            slot: CertSlot::Signature,
             discovered_fid,
             der,
         });
@@ -1613,11 +1654,18 @@ impl CardCheckReport {
                     "Basic PIN 1:             {}",
                     CardCheckHelpers::render_pin_status(self.pin1.as_ref()),
                 )?;
-                let pin2_line = self.pin2.as_ref().map_or_else(
-                    || "not probed (separate QSCD application)".to_owned(),
-                    |status| CardCheckHelpers::render_pin_status(Some(status)),
-                );
-                writeln!(f, "Signature PIN 2:         {pin2_line}")?;
+                writeln!(
+                    f,
+                    "Signature PIN 2:         {} (changed since manufacture: {})",
+                    CardCheckHelpers::render_pin_status(self.pin2.as_ref()),
+                    CardCheckHelpers::render_pin_changed(self.pin2_changed),
+                )?;
+                if self.pin2_requires_change_before_signing() {
+                    writeln!(
+                        f,
+                        "                         Change PIN 2 so you can sign documents."
+                    )?;
+                }
                 writeln!(
                     f,
                     "PUK (shared recovery):    {}",
@@ -3165,11 +3213,11 @@ mod tests {
     }
 
     #[test]
-    fn estonian_pin_counters_skip_fineid_pin_container_metadata() -> TestResult {
+    fn estonian_pin_counters_render_pin2_changed_flag_without_fineid_metadata() -> TestResult {
         const ESTONIAN_PRISTINE_RETRIES: u8 = 3;
         let pristine = PinRetries::from_nibble(ESTONIAN_PRISTINE_RETRIES)
             .ok_or("3 is a valid retry nibble")?;
-        let report = CardCheckReport {
+        let mut report = CardCheckReport {
             reader: "Test Reader".to_owned(),
             identity: CredentialIdentity::new(),
             atr_hex: String::new(),
@@ -3178,16 +3226,20 @@ mod tests {
             certs: Vec::new(),
             pin_reference_scheme: PinReferenceScheme::Estonian,
             pin1: Some(PinStatus::Remaining(pristine)),
-            pin2: None,
+            pin2: Some(PinStatus::Remaining(pristine)),
             puk: Some(PukStatus::Remaining(pristine)),
             pin1_policy: None,
             pin2_policy: None,
             puk_policy: None,
             pin1_changed: None,
-            pin2_changed: None,
+            pin2_changed: Some(false),
             emrtd: None,
             emrtd_error: None,
         };
+        check_true(
+            report.pin2_requires_change_before_signing(),
+            "unchanged Estonian PIN 2 requires change before signing",
+        )?;
         let rendered = format!("{report}");
         check_true(
             rendered.contains("Estonian eID (EF.AOD)"),
@@ -3198,16 +3250,28 @@ mod tests {
             "PIN1 shows retries without FINEID DF2F metadata",
         )?;
         check_true(
-            rendered.contains("Signature PIN 2:         not probed (separate QSCD application)\n"),
-            "PIN2 states separate QSCD application",
+            rendered
+                .contains("Signature PIN 2:         3 retries left (changed since manufacture:"),
+            "PIN2 shows retries and changed flag",
         )?;
         check_true(
-            !rendered.contains("still factory value") && !rendered.contains("DF2F"),
-            "no misleading FINEID container flags",
+            rendered.contains("Change PIN 2 so you can sign documents."),
+            "unchanged PIN2 prints signing blocker notice",
         )?;
         check_true(
             rendered.contains("PUK (shared recovery):    3 retries left\n"),
             "PUK shows retries without FINEID usage metadata",
+        )?;
+
+        report.pin2_changed = Some(true);
+        check_true(
+            !report.pin2_requires_change_before_signing(),
+            "changed Estonian PIN 2 allows signing",
+        )?;
+        let rendered_changed = format!("{report}");
+        check_true(
+            !rendered_changed.contains("Change PIN 2 so you can sign documents."),
+            "changed PIN2 omits signing blocker notice",
         )
     }
 

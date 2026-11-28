@@ -125,15 +125,23 @@ pub fn digits_only(typed: &str, max: usize) -> String {
         .collect()
 }
 
-/// Whether the signing controls can sign: documents wait, nothing runs,
-/// the card in use can sign, and PIN 2 is typed when it is asked here.
+/// Whether the signing controls can start signing: documents wait, nothing
+/// runs, the card in use can sign, and initial PIN 2 does not block signing.
+/// Local cards prompt modally for Signature PIN 2 once the user clicks Sign.
 #[must_use]
-pub fn can_sign(state: &UiState, pin2: &str) -> bool {
+pub fn can_sign(state: &UiState) -> bool {
     !state.pdf_documents.is_empty()
         && !state.busy
         && state.selected_card.is_some()
         && state.signature_supported
-        && (!asks_pin2_here(state) || fits(pin2, &signing_pin_digits()))
+        && !state.pin2_requires_change_before_signing
+}
+
+/// Whether `pin2` entered in the modal signing prompt is digits-only and
+/// within the accepted signing PIN length range.
+#[must_use]
+pub fn pin2_entry_complete(pin2: &str) -> bool {
+    fits(pin2, &signing_pin_digits())
 }
 
 /// Whether the activation form is filled in: an activation PIN, and each
@@ -183,8 +191,10 @@ pub const REMOTE_ON: &str = "On";
 pub const PIN_CODES: &str = "PIN Codes";
 /// The PIN codes button's value while a code is below the retry floor.
 pub const PIN_NEEDS_RESET: &str = "A PIN code needs a reset";
+/// The notice shown when EstEID 2025 initial PIN 2 has not been changed yet.
+pub const CHANGE_PIN2_BEFORE_SIGNING: &str = "Change PIN 2 so you can sign documents.";
 /// The empty drop area's invitation.
-pub const DROP_INVITATION: &str = "Drop documents here to sign them";
+pub const DROP_INVITATION: &str = "Drop documents here to sign them.";
 /// The drop area's accessible name.
 pub const DOCUMENTS_TO_SIGN: &str = "Documents to sign";
 /// The file dialog button of the empty drop area.
@@ -194,15 +204,23 @@ pub const ADD: &str = "Add\u{2026}";
 /// Empties the pile.
 pub const CLEAR: &str = "Clear";
 /// The signing method choice.
-pub const SIGNING_METHOD: &str = "Signing method";
+pub const SIGNING_METHOD: &str = "Format";
 /// Each PDF signed in itself.
-pub const SEPARATELY: &str = "Separately (PDF)";
+pub const FORMAT_PDF: &str = "PDF";
 /// One container over every document.
-pub const AS_A_PACKAGE: &str = "As a package";
+pub const FORMAT_ASICE: &str = "ASiC-E";
 /// The PIN 2 field of the signing controls.
 pub const PIN_2: &str = "Signature PIN 2";
-/// Signs the pile.
+/// Heading of the modal PIN 2 prompt opened when clicking Sign.
+pub const ENTER_PIN2_PROMPT: &str = "Enter Signature PIN 2";
+/// Signs the pile (opens the modal PIN 2 prompt for local cards).
 pub const SIGN: &str = "Sign\u{2026}";
+/// Confirms signing inside the modal PIN 2 prompt.
+pub const SIGN_CONFIRM: &str = "Sign";
+/// Cancels the modal PIN 2 prompt.
+pub const CANCEL: &str = "Cancel";
+/// Acknowledges an error outcome in the status box.
+pub const OK: &str = "OK";
 /// The accessible name of the progress shown while signing.
 pub const SIGNING_DOCUMENT: &str = "Signing document\u{2026}";
 /// The activation form's heading for an identity card.
@@ -368,6 +386,9 @@ pub enum WindowContent {
     CardAccessNumber(CanRequest),
     /// The activation form, in place of the line too.
     Activation,
+    /// The orange notice box asking the holder to change initial PIN 2
+    /// before document signing is available (EstEID 2025).
+    Pin2ChangeRequired,
     /// The pairing prompt and its code boxes.
     PairingPrompt,
     /// The drop area and the signing controls.
@@ -378,9 +399,10 @@ pub enum WindowContent {
 
 impl WindowContent {
     /// The content for `state`, the first that holds: a contactless card
-    /// asking for its number, a card waiting to be taken into use, the
-    /// pairing prompt while remote use is on with no phone card shown and
-    /// nothing else to show, the documents while an identity is
+    /// asking for its number, a card waiting to be taken into use, an
+    /// EstEID 2025 card whose initial PIN 2 must be changed before signing,
+    /// the pairing prompt while remote use is on with no phone card shown
+    /// and nothing else to show, the documents while an identity is
     /// available or documents wait.
     #[must_use]
     pub fn derive(state: &UiState) -> Self {
@@ -389,6 +411,9 @@ impl WindowContent {
         }
         if state.activation_available {
             return Self::Activation;
+        }
+        if state.selected_card_is_local && state.pin2_requires_change_before_signing {
+            return Self::Pin2ChangeRequired;
         }
         let line = IdentityLine::derive(state);
         let pile = !state.pdf_documents.is_empty();
@@ -401,6 +426,52 @@ impl WindowContent {
             Self::LineOnly
         }
     }
+}
+
+/// Visual tone of the PIN Codes button beside the identity box (matching
+/// macOS `PinCodesButton.cardStyle`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinCodesButtonTone {
+    /// Normal primary tint.
+    Normal,
+    /// Orange tint when initial PIN 2 must be changed before signing.
+    Warning,
+    /// Red tint when a credential is blocked or on its last attempt.
+    Critical,
+}
+
+/// Visual tone of the PIN Codes button for `state`.
+#[must_use]
+pub fn pin_codes_button_tone(state: &UiState) -> PinCodesButtonTone {
+    if Recovery::derive(state).is_some() {
+        PinCodesButtonTone::Critical
+    } else if state.selected_card_is_local
+        && !state.activation_available
+        && state.pin2_requires_change_before_signing
+    {
+        PinCodesButtonTone::Warning
+    } else {
+        PinCodesButtonTone::Normal
+    }
+}
+
+/// Accessible description / tooltip suffix of the PIN Codes button.
+#[must_use]
+pub fn pin_codes_button_description(state: &UiState) -> &'static str {
+    match pin_codes_button_tone(state) {
+        PinCodesButtonTone::Critical => PIN_NEEDS_RESET,
+        PinCodesButtonTone::Warning => CHANGE_PIN2_BEFORE_SIGNING,
+        PinCodesButtonTone::Normal => "",
+    }
+}
+
+/// Whether the PIN Codes window should open automatically once per card
+/// insertion (critical retry health or unchanged EstEID 2025 initial PIN 2).
+#[must_use]
+pub fn opens_pin_codes_automatically(state: &UiState) -> bool {
+    toolbar_opens_pin_codes(state)
+        && (Recovery::derive(state).is_some()
+            || (state.selected_card_is_local && state.pin2_requires_change_before_signing))
 }
 
 /// Whether the toolbar button opens the PIN codes window rather than
@@ -448,7 +519,7 @@ fn puk_tries(status: Option<PukStatus>) -> Option<u8> {
     }
 }
 
-/// Whether a PIN needs a reset: its counter is on the last two tries
+/// Whether a PIN needs a reset: its counter is on the last try
 /// or at none. The floor sends a PIN at no tries left to the card, which
 /// refuses it for itself, so only the PUK brings that PIN back.
 fn pin_below_floor(slot: PinSlot, status: Option<PinStatus>, scheme: PinReferenceScheme) -> bool {
@@ -458,7 +529,7 @@ fn pin_below_floor(slot: PinSlot, status: Option<PinStatus>, scheme: PinReferenc
 }
 
 /// Whether the floor refuses the PUK on a counter it reports: its last
-/// two tries. A PUK at no tries left or blocked is not refused: the
+/// try. A PUK at no tries left or blocked is not refused: the
 /// reset goes to the card, which answers for itself.
 fn puk_refused(status: Option<PukStatus>, scheme: PinReferenceScheme) -> bool {
     puk_tries(status).is_some() && status.is_some_and(|s| check_puk_retry_floor(s, scheme).is_err())
@@ -472,14 +543,14 @@ pub enum Recovery {
     ResetPin1,
     /// PIN 2 is below the floor: reset it with the PUK.
     ResetPin2,
-    /// The PUK is on its last two tries: other software recovers the
+    /// The PUK is on its last try: other software recovers the
     /// card.
     UseOtherSoftware,
 }
 
 impl Recovery {
     /// What the card in a reader here needs, when the PUK is on its last
-    /// two tries or a PIN needs a reset. A PUK at no tries left or blocked
+    /// try or a PIN needs a reset. A PUK at no tries left or blocked
     /// needs nothing of its own: the code in the holder's hand may be an
     /// activation code, and the card answers for itself.
     #[must_use]
@@ -496,9 +567,7 @@ impl Recovery {
             Some(Self::UseOtherSoftware)
         } else if pin_below_floor(PinSlot::Pin1, state.pin1_status, scheme) {
             Some(Self::ResetPin1)
-        } else if scheme != PinReferenceScheme::Estonian
-            && pin_below_floor(PinSlot::Pin2, state.pin2_status, scheme)
-        {
+        } else if pin_below_floor(PinSlot::Pin2, state.pin2_status, scheme) {
             Some(Self::ResetPin2)
         } else {
             None
@@ -510,16 +579,16 @@ impl Recovery {
     pub fn sentences(self) -> [&'static str; 2] {
         match self {
             Self::ResetPin1 => [
-                "RefineID does not use Basic PIN 1 with fewer than 3 attempts left.",
+                "RefineID does not use Basic PIN 1 on the last attempt.",
                 "Reset Basic PIN 1 with the PUK, or use other software.",
             ],
             Self::ResetPin2 => [
-                "RefineID does not use Signature PIN 2 with fewer than 3 attempts left.",
+                "RefineID does not use Signature PIN 2 on the last attempt.",
                 "Reset Signature PIN 2 with the PUK, or use other software.",
             ],
             Self::UseOtherSoftware => [
                 "Use other software to recover the card",
-                "RefineID will not use either of the final two PUK attempts.",
+                "RefineID does not use the last PUK attempt.",
             ],
         }
     }
@@ -535,13 +604,17 @@ impl Recovery {
         }
     }
 
-    /// The task the window opens on.
+    /// The task the window opens on: the required reset when critical,
+    /// `ChangePin2` when EstEID 2025 initial PIN 2 must be changed before
+    /// signing, otherwise `ChangePin1`.
     #[must_use]
-    pub fn initial_task(recovery: Option<Self>) -> PinTask {
+    pub fn initial_task(recovery: Option<Self>, pin2_requires_change: bool) -> PinTask {
         match recovery {
             Some(Self::ResetPin2) => PinTask::ResetPin2,
             Some(Self::ResetPin1) => PinTask::ResetPin1,
-            Some(Self::UseOtherSoftware) | None => PinTask::ChangePin1,
+            Some(Self::UseOtherSoftware) => PinTask::ChangePin1,
+            None if pin2_requires_change => PinTask::ChangePin2,
+            None => PinTask::ChangePin1,
         }
     }
 }
@@ -568,14 +641,14 @@ impl PinTask {
         Self::ResetPin2,
     ];
 
-    /// The task's name in the task selector.
+    /// The task's name in the task selector (matching macOS segmented tabs).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            Self::ChangePin1 => "Change Basic PIN 1",
-            Self::ChangePin2 => "Change Signature PIN 2",
-            Self::ResetPin1 => "Reset Basic PIN 1",
-            Self::ResetPin2 => "Reset Signature PIN 2",
+            Self::ChangePin1 => "Change PIN 1",
+            Self::ChangePin2 => "Change PIN 2",
+            Self::ResetPin1 => "Reset PIN 1",
+            Self::ResetPin2 => "Reset PIN 2",
         }
     }
 
@@ -663,15 +736,9 @@ impl PinTask {
         match self {
             Self::ChangePin1 => state.pin1_change_available,
             Self::ChangePin2 => state.pin2_change_available,
-            Self::ResetPin1 => state
+            Self::ResetPin1 | Self::ResetPin2 => state
                 .puk_status
                 .is_some_and(|status| check_puk_retry_floor(status, scheme).is_ok()),
-            Self::ResetPin2 => {
-                scheme != PinReferenceScheme::Estonian
-                    && state
-                        .puk_status
-                        .is_some_and(|status| check_puk_retry_floor(status, scheme).is_ok())
-            }
         }
     }
 
@@ -738,9 +805,7 @@ pub fn attempts_below_full(state: &UiState) -> Vec<AttemptsEntry> {
     }
     [
         pin("Basic PIN 1", PinSlot::Pin1, state.pin1_status),
-        (scheme != PinReferenceScheme::Estonian)
-            .then(|| pin("Signature PIN 2", PinSlot::Pin2, state.pin2_status))
-            .flatten(),
+        pin("Signature PIN 2", PinSlot::Pin2, state.pin2_status),
         puk(state.puk_status),
     ]
     .into_iter()
@@ -866,14 +931,14 @@ mod tests {
         // A pairing without the signing grant asks for no PIN 2 here either.
         assert!(!asks_pin2_here(&state));
         state.pdf_documents = vec!["/documents/report.pdf".into()];
-        assert!(!can_sign(&state, ""));
+        assert!(!can_sign(&state));
         state.pdf_documents.clear();
         state.signature_supported = true;
         assert_eq!(IdentityLine::derive(&state).text(), "Tormanen (via phone)");
         assert_eq!(WindowContent::derive(&state), WindowContent::Documents);
         assert!(!asks_pin2_here(&state));
         state.pdf_documents = vec!["/documents/report.pdf".into()];
-        assert!(can_sign(&state, ""));
+        assert!(can_sign(&state));
         state.pdf_documents.clear();
         assert!(!toolbar_opens_pin_codes(&state));
 
@@ -961,7 +1026,7 @@ mod tests {
     fn a_verified_counter_hides_no_other_counter_below_the_floor() {
         let mut state = local_card_state();
         state.pin1_status = Some(PinStatus::Verified);
-        state.pin2_status = Some(PinStatus::Remaining(retries(2)));
+        state.pin2_status = Some(PinStatus::Remaining(retries(1)));
         state.puk_status = Some(PukStatus::Remaining(retries(5)));
         assert_eq!(Recovery::derive(&state), Some(Recovery::ResetPin2));
         state.puk_status = Some(PukStatus::NoInfo);
@@ -973,7 +1038,7 @@ mod tests {
     #[test]
     fn a_counter_below_the_floor_names_the_way_back() {
         let mut state = local_card_state();
-        state.pin1_status = Some(PinStatus::Remaining(retries(2)));
+        state.pin1_status = Some(PinStatus::Remaining(retries(1)));
         state.pin2_status = Some(PinStatus::Remaining(retries(5)));
         state.puk_status = Some(PukStatus::Remaining(retries(5)));
         let recovery = Recovery::derive(&state);
@@ -981,7 +1046,7 @@ mod tests {
         assert_eq!(
             Recovery::ResetPin1.sentences(),
             [
-                "RefineID does not use Basic PIN 1 with fewer than 3 attempts left.",
+                "RefineID does not use Basic PIN 1 on the last attempt.",
                 "Reset Basic PIN 1 with the PUK, or use other software."
             ]
         );
@@ -989,24 +1054,24 @@ mod tests {
             Recovery::tasks(recovery),
             &[PinTask::ResetPin1, PinTask::ResetPin2]
         );
-        assert_eq!(Recovery::initial_task(recovery), PinTask::ResetPin1);
+        assert_eq!(Recovery::initial_task(recovery, false), PinTask::ResetPin1);
         assert_eq!(
             attempts_below_full(&state),
             vec![AttemptsEntry {
-                text: "Basic PIN 1 2/5".to_owned(),
+                text: "Basic PIN 1 1/5".to_owned(),
                 below_floor: true
             }]
         );
 
         state.pin1_status = Some(PinStatus::Locked);
         assert_eq!(attempts_below_full(&state)[0].text, "Basic PIN 1 blocked");
-        state.puk_status = Some(PukStatus::Remaining(retries(2)));
+        state.puk_status = Some(PukStatus::Remaining(retries(1)));
         assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
         assert!(Recovery::tasks(Recovery::derive(&state)).is_empty());
     }
 
     /// A PIN at no tries left or blocked reads as blocked or never set:
-    /// it is offered the reset like a PIN on its last two tries.
+    /// it is offered the reset like a PIN on its last attempt.
     #[test]
     fn a_pin_at_no_tries_left_or_blocked_opens_on_its_reset() {
         for status in [PinStatus::Remaining(retries(NO_TRIES)), PinStatus::Locked] {
@@ -1020,7 +1085,7 @@ mod tests {
                 Recovery::tasks(recovery),
                 &[PinTask::ResetPin1, PinTask::ResetPin2]
             );
-            assert_eq!(Recovery::initial_task(recovery), PinTask::ResetPin2);
+            assert_eq!(Recovery::initial_task(recovery, false), PinTask::ResetPin2);
             assert!(PinTask::ResetPin2.available(&state));
             assert_eq!(
                 attempts_below_full(&state),
@@ -1044,7 +1109,7 @@ mod tests {
             state.puk_status = Some(status);
             let recovery = Recovery::derive(&state);
             assert_eq!(recovery, Some(Recovery::ResetPin2));
-            assert_eq!(Recovery::initial_task(recovery), PinTask::ResetPin2);
+            assert_eq!(Recovery::initial_task(recovery, false), PinTask::ResetPin2);
             assert!(PinTask::ResetPin2.available(&state));
             assert!(attempts_below_full(&state).contains(&AttemptsEntry {
                 text: "PUK blocked".to_owned(),
@@ -1058,18 +1123,16 @@ mod tests {
         }
     }
 
-    /// The PUK's last two tries are refused whatever the PINs read, and
+    /// The PUK's last try is refused whatever the PINs read, and
     /// the window offers no task.
     #[test]
-    fn a_puk_on_its_last_tries_offers_no_task() {
-        for tries in [2, 1] {
-            let mut state = local_card_state();
-            state.pin2_status = Some(PinStatus::Locked);
-            state.puk_status = Some(PukStatus::Remaining(retries(tries)));
-            assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
-            assert!(Recovery::tasks(Recovery::derive(&state)).is_empty());
-            assert!(!PinTask::ResetPin2.available(&state));
-        }
+    fn a_puk_on_its_last_try_offers_no_task() {
+        let mut state = local_card_state();
+        state.pin2_status = Some(PinStatus::Locked);
+        state.puk_status = Some(PukStatus::Remaining(retries(1)));
+        assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
+        assert!(Recovery::tasks(Recovery::derive(&state)).is_empty());
+        assert!(!PinTask::ResetPin2.available(&state));
     }
 
     #[test]
@@ -1147,19 +1210,23 @@ mod tests {
     }
 
     #[test]
-    fn estonian_card_uses_three_try_limit_and_disables_pin2_tasks() {
+    fn estonian_card_uses_three_try_limit_and_handles_initial_pin2_change_and_reset() {
         let mut estonian = card(CardSource::Local);
         estonian.report.pin_reference_scheme = PinReferenceScheme::Estonian;
         let limit = PinReferenceScheme::Estonian.pin_retry_limit();
         let mut state = UiState {
+            reader: ReaderPresence::Card,
+            has_local_card: true,
             cards: vec![estonian],
             selected_card: Some(0),
             selected_card_is_local: true,
             pin1_status: Some(PinStatus::Remaining(retries(limit))),
-            pin2_status: Some(PinStatus::Remaining(retries(1))),
+            pin2_status: Some(PinStatus::Remaining(retries(limit))),
             puk_status: Some(PukStatus::Remaining(retries(limit))),
             pin1_change_available: true,
-            pin2_change_available: false,
+            pin2_change_available: true,
+            pin2_requires_change_before_signing: true,
+            signature_supported: false,
             ..UiState::default()
         };
         assert!(
@@ -1167,17 +1234,44 @@ mod tests {
             "pristine Estonian 3-try counters are full"
         );
         assert!(PinTask::ResetPin1.available(&state));
-        assert!(!PinTask::ResetPin2.available(&state));
+        assert!(PinTask::ResetPin2.available(&state));
         assert_eq!(Recovery::derive(&state), None);
+        assert_eq!(
+            WindowContent::derive(&state),
+            WindowContent::Pin2ChangeRequired
+        );
+        assert_eq!(pin_codes_button_tone(&state), PinCodesButtonTone::Warning);
+        assert_eq!(
+            pin_codes_button_description(&state),
+            CHANGE_PIN2_BEFORE_SIGNING
+        );
+        assert!(opens_pin_codes_automatically(&state));
+        assert_eq!(
+            Recovery::initial_task(None, state.pin2_requires_change_before_signing),
+            PinTask::ChangePin2
+        );
 
+        // Two tries left on a 3-try Estonian card is still above the 1-try floor.
         state.pin1_status = Some(PinStatus::Remaining(retries(limit - 1)));
-        assert_eq!(Recovery::derive(&state), Some(Recovery::ResetPin1));
+        assert_eq!(Recovery::derive(&state), None);
         assert_eq!(
             attempts_below_full(&state),
             vec![AttemptsEntry {
                 text: format!("Basic PIN 1 {}/{limit}", limit - 1),
-                below_floor: true,
+                below_floor: false,
             }]
+        );
+
+        // One try left triggers critical recovery (and takes precedence over warning).
+        state.pin2_status = Some(PinStatus::Remaining(retries(1)));
+        assert_eq!(Recovery::derive(&state), Some(Recovery::ResetPin2));
+        assert_eq!(pin_codes_button_tone(&state), PinCodesButtonTone::Critical);
+        assert_eq!(
+            Recovery::initial_task(
+                Recovery::derive(&state),
+                state.pin2_requires_change_before_signing
+            ),
+            PinTask::ResetPin2
         );
     }
 }

@@ -642,6 +642,7 @@ fn report_outcome(
                 &e,
                 ReaderSignError::PinRejected { .. }
                     | ReaderSignError::RetryFloor(_)
+                    | ReaderSignError::Pin2ChangeRequired
                     | ReaderSignError::PinPolicy { .. }
             ) =>
         {
