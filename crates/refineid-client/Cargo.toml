@@ -76,3 +76,5 @@ p256.workspace = true
 pkcs8.workspace = true
 # Randomness for the SCS identity key and certificate serial.
 getrandom.workspace = true
+# JSON framing for the Web eID (`eu.webeid`) native messaging host.
+serde_json.workspace = true

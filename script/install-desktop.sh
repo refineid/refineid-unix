@@ -117,10 +117,141 @@ else
     AUTOSTART_DIR="$DESTDIR/etc/xdg/autostart"
 fi
 install -d "$POLICY_DIR" "$DESTDIR$PREFIX/libexec/refineid" "$AUTOSTART_DIR"
-INSTALLED_POLICY_DIR="${POLICY_DIR#"$DESTDIR"}"
-printf '{\n  "policies": {\n    "SecurityDevices": {\n      "RefineID": "%s"\n    }\n  }\n}\n' \
-    "$MODULE" \
-    > "$POLICY_DIR/policies.json"
+write_firefox_policy() {
+    policy_file="$1"
+    module_path="$2"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$policy_file" "$module_path" <<'PY'
+import json, os, pathlib, sys, tempfile
+path = pathlib.Path(sys.argv[1])
+module = sys.argv[2]
+data = {}
+if path.exists():
+    raw = path.read_text(encoding="utf-8")
+    if raw.strip():
+        loaded = json.loads(raw)
+        if not isinstance(loaded, dict):
+            sys.exit(f"{path}: expected top-level JSON object")
+        data = loaded
+policies = data.setdefault("policies", {})
+if not isinstance(policies, dict):
+    sys.exit(f"{path}: expected 'policies' to be a JSON object")
+sec = policies.setdefault("SecurityDevices", {})
+if not isinstance(sec, dict):
+    sys.exit(f"{path}: expected 'SecurityDevices' to be a JSON object")
+if isinstance(sec.get("Add"), dict):
+    sec["Add"]["RefineID"] = module
+else:
+    sec["RefineID"] = module
+exts = policies.setdefault("ExtensionSettings", {})
+if not isinstance(exts, dict):
+    sys.exit(f"{path}: expected 'ExtensionSettings' to be a JSON object")
+exts.setdefault("{e68418bc-f2b0-4459-a9ea-3e72b6751b07}", {
+    "installation_mode": "normal_installed",
+    "install_url": "https://addons.mozilla.org/firefox/downloads/latest/web-eid-webextension/latest.xpi",
+})
+fd, tmp_name = tempfile.mkstemp(prefix=".policies.", dir=str(path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(data, indent=2) + "\n")
+    os.chmod(tmp_name, 0o644)
+    os.replace(tmp_name, path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+    else
+        if [ -s "$policy_file" ]; then
+            echo "install-desktop.sh: $policy_file already exists and python3 is unavailable to merge it safely" >&2
+            exit 1
+        fi
+        case "$module_path" in
+            *\"*|*\\*)
+                echo "install-desktop.sh: unsupported characters in module path: $module_path" >&2
+                exit 1
+                ;;
+        esac
+        tmp_policy="${policy_file}.tmp.$$"
+        cat > "$tmp_policy" <<EOF
+{
+  "policies": {
+    "SecurityDevices": {
+      "RefineID": "$module_path"
+    },
+    "ExtensionSettings": {
+      "{e68418bc-f2b0-4459-a9ea-3e72b6751b07}": {
+        "installation_mode": "normal_installed",
+        "install_url": "https://addons.mozilla.org/firefox/downloads/latest/web-eid-webextension/latest.xpi"
+      }
+    }
+  }
+}
+EOF
+        chmod 644 "$tmp_policy"
+        mv -f "$tmp_policy" "$policy_file"
+    fi
+}
+write_firefox_policy "$POLICY_DIR/policies.json" "$MODULE"
+# Native messaging host (`eu.webeid`) for the official Web eID browser extension.
+# Installed as a symlink so `refineid-gui` detects `argv[0] == refineid-webeid`
+# directly without spawning `/bin/sh`.
+WEBEID_LINK="$DESTDIR$PREFIX/libexec/refineid/refineid-webeid"
+ln -sfn "$PREFIX/bin/refineid-gui" "$WEBEID_LINK"
+WEBEID_INSTALLED_PATH="$PREFIX/libexec/refineid/refineid-webeid"
+case "$WEBEID_INSTALLED_PATH" in
+    *\"*|*\\*)
+        echo "install-desktop.sh: unsupported characters in host path: $WEBEID_INSTALLED_PATH" >&2
+        exit 1
+        ;;
+esac
+write_mozilla_nmh() {
+    install -d "$1"
+    tmp_nmh="$1/.eu.webeid.json.tmp.$$"
+    cat > "$tmp_nmh" <<EOF
+{
+  "name": "eu.webeid",
+  "description": "RefineID Web eID native application",
+  "path": "$WEBEID_INSTALLED_PATH",
+  "type": "stdio",
+  "allowed_extensions": [ "{e68418bc-f2b0-4459-a9ea-3e72b6751b07}" ]
+}
+EOF
+    chmod 644 "$tmp_nmh"
+    mv -f "$tmp_nmh" "$1/eu.webeid.json"
+}
+write_chromium_nmh() {
+    install -d "$1"
+    tmp_nmh="$1/.eu.webeid.json.tmp.$$"
+    cat > "$tmp_nmh" <<EOF
+{
+  "name": "eu.webeid",
+  "description": "RefineID Web eID native application",
+  "path": "$WEBEID_INSTALLED_PATH",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://gnmckgbandlkacikdndelhfghdejfido/",
+    "chrome-extension://ncibgoaomkmdpilpocfeponihegamlic/"
+  ]
+}
+EOF
+    chmod 644 "$tmp_nmh"
+    mv -f "$tmp_nmh" "$1/eu.webeid.json"
+}
+OS_NAME="$(uname -s)"
+if [ "$OS_NAME" = "Linux" ]; then
+    write_mozilla_nmh "$DESTDIR/usr/lib/mozilla/native-messaging-hosts"
+    if [ -d "$DESTDIR/usr/lib64/mozilla" ] || { [ -z "$DESTDIR" ] && [ -d /usr/lib64/mozilla ]; }; then
+        write_mozilla_nmh "$DESTDIR/usr/lib64/mozilla/native-messaging-hosts"
+    fi
+    write_chromium_nmh "$DESTDIR/etc/chromium/native-messaging-hosts"
+    write_chromium_nmh "$DESTDIR/etc/opt/chrome/native-messaging-hosts"
+else
+    write_mozilla_nmh "$DESTDIR$PREFIX/lib/mozilla/native-messaging-hosts"
+    write_chromium_nmh "$DESTDIR$PREFIX/etc/chromium/native-messaging-hosts"
+fi
 # OpenBSD confines both browsers with unveil(2); the module in the main
 # process reads and locks the phone pairings under the user's
 # configuration directory. Each browser spells that directory its own way.

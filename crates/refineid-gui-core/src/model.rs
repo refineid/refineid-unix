@@ -56,19 +56,68 @@ pub struct ManagedCard {
     pub activation_context: Option<ActivationCardContext>,
 }
 
-/// The common name without the trailing identifier.
+/// Minimum character length for a trailing identity token (FINEID SATU/PEUIN
+/// or Estonian personal code) stripped from a certificate common name.
+const MIN_IDENTIFIER_LEN: usize = 6;
+/// Maximum character length for a trailing identity token stripped from CN.
+const MAX_IDENTIFIER_LEN: usize = 20;
+
+fn is_identifier_token(token: &str) -> bool {
+    let len = token.chars().count();
+    (MIN_IDENTIFIER_LEN..=MAX_IDENTIFIER_LEN).contains(&len)
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && token.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn matches_subject_identifier(peuin: Option<&str>, segment: &str) -> bool {
+    let Some(id) = peuin else {
+        return false;
+    };
+    if segment == id {
+        return true;
+    }
+    id.strip_suffix(segment)
+        .is_some_and(|prefix| prefix.ends_with('-'))
+}
+
+/// The common name without any trailing identifier.
 ///
-/// A citizen certificate's subject common name is the surname, the
-/// given names and the identifier, in that order (FINEID S2 §6.3.6.1).
-/// The name shown is the common name as the card carries it, less
-/// that last token when it equals the identifier.
+/// FINEID citizen certificates format CN as `Surname GivenNames <PEUIN>`,
+/// while Estonian eID certificates format CN as
+/// `SURNAME,GIVEN NAMES,<personal-code>`. Both forms drop the trailing
+/// identifier and join remaining name segments with single spaces, matching
+/// macOS `DistinguishedName.cleanedCommonName`.
 fn holder_name(common_name: &str, peuin: Option<&str>) -> String {
-    let trimmed = common_name.trim_end();
-    peuin
+    let trimmed = common_name.trim();
+    if trimmed.contains(',') {
+        let segments: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if segments.len() > 1
+            && let Some(last) = segments.last()
+            && (matches_subject_identifier(peuin, last) || is_identifier_token(last))
+        {
+            return segments[..segments.len() - 1].join(" ");
+        }
+    }
+    if let Some(stripped) = peuin
         .and_then(|id| trimmed.strip_suffix(id))
         .and_then(|rest| rest.strip_suffix(' '))
-        .map_or(trimmed, str::trim_end)
-        .to_owned()
+    {
+        return stripped.trim_end().to_owned();
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() > 1
+        && let Some(last) = parts.last()
+        && is_identifier_token(last)
+    {
+        return parts[..parts.len() - 1].join(" ");
+    }
+    trimmed.to_owned()
 }
 
 impl ManagedCard {
@@ -497,13 +546,26 @@ mod tests {
         );
         assert_eq!(
             holder_name("Tormanen Paivi 12345678N", None),
-            "Tormanen Paivi 12345678N"
+            "Tormanen Paivi"
         );
         assert_eq!(
             holder_name("Tormanen Paivi", Some("12345678N")),
             "Tormanen Paivi"
         );
         assert_eq!(holder_name("12345678N", Some("12345678N")), "12345678N");
+        assert_eq!(
+            holder_name("SAMPLE,JANE DOE,38001010001", Some("PNOEE-38001010001")),
+            "SAMPLE JANE DOE"
+        );
+        assert_eq!(
+            holder_name("SAMPLE,JANE DOE,38001010001", None),
+            "SAMPLE JANE DOE"
+        );
+        // Comma-containing FINEID CN must drop only the trailing ID token, not the given name.
+        assert_eq!(
+            holder_name("Smith-Jones, Anna 123456789X", Some("123456789X")),
+            "Smith-Jones, Anna"
+        );
     }
 
     #[test]

@@ -79,6 +79,7 @@ pub mod text;
 pub mod trusted_lists;
 pub mod user_agent;
 pub mod verify;
+pub mod webeid;
 
 #[cfg(test)]
 pub mod test_util {

@@ -526,9 +526,6 @@ impl Ui {
             .resizable(true)
             .build();
 
-        let header = gtk4::HeaderBar::new();
-        window.set_titlebar(Some(&header));
-
         let root = column();
         root.set_margin_top(PADDING);
         root.set_margin_bottom(PADDING);
@@ -555,7 +552,7 @@ impl Ui {
         status_spinner.set_valign(gtk4::Align::Center);
         name(&status_spinner, window::SIGNING_DOCUMENT);
         let identity = text_label("");
-        identity.set_selectable(true);
+        identity.set_selectable(false);
         identity.set_hexpand(true);
         identity.set_halign(gtk4::Align::Start);
         identity.set_valign(gtk4::Align::Center);
