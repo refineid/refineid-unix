@@ -171,7 +171,7 @@ pub trait UiDriver: Send + 'static {
 - `pin1_status`, `pin2_status`, `puk_status`, `pin2_requires_change_before_signing` and what they allow (`pin1_change_available`, `pin2_change_available`, `activation_available`, ...)
 - `pdf_documents: Vec<PathBuf>`, `sign_format`, `sign_result`: the pile, the signing method, the outcome
 - `remote_use`, `phone: Option<PairedPhone>`, `pairing: Option<RappPairingState>`, `phone_reader_empty`, `phone_that_forgot`
-- `busy`, `status_message`: an operation runs; the last failure
+- `busy`, `signing`, `status_message`: an operation runs; signing is in flight; the last failure
 
 `refineid_gui_core::window` derives what the window shows from a state, so both drivers show the same states with the same words: `IdentityLine`, `WindowContent`, `PinCodesButtonTone`, `Recovery`, `PinTask` and `attempts_below_full`. Its texts are the Apple app's English source strings for the same states.
 
@@ -180,7 +180,7 @@ pub trait UiDriver: Send + 'static {
 - `ChangePin { slot, current_pin, new_pin }` and `ReactivatePin { slot, puk, new_pin }`
 - `EnterCan(Can)`
 - `AddDocuments(Vec<PathBuf>)`, `RemoveDocument(PathBuf)`, `ClearDocuments`, `SetSignFormat(SignFormat)`
-- `SignDocuments { pin2 }`, `AcknowledgeStatus`
+- `SignDocuments { pin2, expected_serial }`, `AcknowledgeStatus`
 - `StartPairing { code }` and `SetRemoteUse(bool)`
 
 ### 4.3 Workstation UX Hygiene Contract

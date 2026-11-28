@@ -2098,6 +2098,7 @@ dependencies = [
  "refineid-gui-core",
  "refineid-lib-core",
  "refineid-rapp-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -2105,9 +2106,11 @@ name = "refineid-gui-gtk4"
 version = "26.11.28"
 dependencies = [
  "gtk4",
+ "refineid-dev-errors",
  "refineid-gui-core",
  "refineid-lib-core",
  "refineid-rapp-core",
+ "zeroize",
 ]
 
 [[package]]

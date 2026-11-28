@@ -28,7 +28,7 @@
   "crates/refineid-gui-core/src/model.rs": 1,
   "crates/refineid-gui-core/src/window.rs": 22,
   "crates/refineid-gui-fltk/src/driver.rs": 39,
-  "crates/refineid-gui-gtk4/src/driver.rs": 21,
+  "crates/refineid-gui-gtk4/src/driver.rs": 20,
   "crates/refineid-lib-core/src/aa.rs": 8,
   "crates/refineid-lib-core/src/backend.rs": 1,
   "crates/refineid-lib-core/src/ca.rs": 140,

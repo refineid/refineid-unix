@@ -126,22 +126,55 @@ pub fn digits_only(typed: &str, max: usize) -> String {
 }
 
 /// Whether the signing controls can start signing: documents wait, nothing
-/// runs, the card in use can sign, and initial PIN 2 does not block signing.
+/// runs, the card in use can sign, initial PIN 2 does not block signing, and
+/// (for a local card) Signature PIN 2 is not below the retry floor.
 /// Local cards prompt modally for Signature PIN 2 once the user clicks Sign.
 #[must_use]
 pub fn can_sign(state: &UiState) -> bool {
+    let pin2_unavailable = state.selected_card_is_local
+        && pin_below_floor(PinSlot::Pin2, state.pin2_status, active_scheme(state));
     !state.pdf_documents.is_empty()
         && !state.busy
         && state.selected_card.is_some()
         && state.signature_supported
         && !state.pin2_requires_change_before_signing
+        && !pin2_unavailable
+}
+
+/// The most digits the modal Signature PIN 2 prompt accepts for the card in use.
+#[must_use]
+pub fn signing_pin_max_length(state: &UiState) -> usize {
+    most(pin_digits(state, PinSlot::Pin2))
 }
 
 /// Whether `pin2` entered in the modal signing prompt is digits-only and
-/// within the accepted signing PIN length range.
+/// within the selected card's accepted Signature PIN 2 length range.
 #[must_use]
-pub fn pin2_entry_complete(pin2: &str) -> bool {
-    fits(pin2, &signing_pin_digits())
+pub fn pin2_entry_complete(state: &UiState, pin2: &str) -> bool {
+    fits_card(pin2, pin_digits(state, PinSlot::Pin2).as_ref())
+}
+
+/// ASCII Unit Separator dividing reader name and token identifier in a card key.
+const CARD_KEY_SEPARATOR: char = '\u{1f}';
+
+/// Stable identity key for the currently selected local card (`reader` +
+/// token serial or ATR fallback), used to bind modal PIN prompts and track
+/// per-card PIN Codes window auto-open state across direct card swaps.
+#[must_use]
+pub fn local_card_identity_key(state: &UiState) -> Option<String> {
+    if !state.selected_card_is_local {
+        return None;
+    }
+    let card = state
+        .selected_card
+        .and_then(|index| state.cards.get(index))?;
+    let token = card
+        .report
+        .token_info
+        .serial_number_hex
+        .as_ref()
+        .map_or(card.report.atr_hex.as_str(), |serial| serial.as_str());
+    Some(format!("{}{CARD_KEY_SEPARATOR}{token}", card.report.reader))
 }
 
 /// Whether the activation form is filled in: an activation PIN, and each
@@ -605,16 +638,17 @@ impl Recovery {
     }
 
     /// The task the window opens on: the required reset when critical,
+    /// `None` when only other software can help (`UseOtherSoftware`),
     /// `ChangePin2` when EstEID 2025 initial PIN 2 must be changed before
     /// signing, otherwise `ChangePin1`.
     #[must_use]
-    pub fn initial_task(recovery: Option<Self>, pin2_requires_change: bool) -> PinTask {
+    pub fn initial_task(recovery: Option<Self>, pin2_requires_change: bool) -> Option<PinTask> {
         match recovery {
-            Some(Self::ResetPin2) => PinTask::ResetPin2,
-            Some(Self::ResetPin1) => PinTask::ResetPin1,
-            Some(Self::UseOtherSoftware) => PinTask::ChangePin1,
-            None if pin2_requires_change => PinTask::ChangePin2,
-            None => PinTask::ChangePin1,
+            Some(Self::ResetPin2) => Some(PinTask::ResetPin2),
+            Some(Self::ResetPin1) => Some(PinTask::ResetPin1),
+            Some(Self::UseOtherSoftware) => None,
+            None if pin2_requires_change => Some(PinTask::ChangePin2),
+            None => Some(PinTask::ChangePin1),
         }
     }
 }
@@ -1054,7 +1088,10 @@ mod tests {
             Recovery::tasks(recovery),
             &[PinTask::ResetPin1, PinTask::ResetPin2]
         );
-        assert_eq!(Recovery::initial_task(recovery, false), PinTask::ResetPin1);
+        assert_eq!(
+            Recovery::initial_task(recovery, false),
+            Some(PinTask::ResetPin1)
+        );
         assert_eq!(
             attempts_below_full(&state),
             vec![AttemptsEntry {
@@ -1068,6 +1105,10 @@ mod tests {
         state.puk_status = Some(PukStatus::Remaining(retries(1)));
         assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
         assert!(Recovery::tasks(Recovery::derive(&state)).is_empty());
+        assert_eq!(
+            Recovery::initial_task(Recovery::derive(&state), false),
+            None
+        );
     }
 
     /// A PIN at no tries left or blocked reads as blocked or never set:
@@ -1085,7 +1126,10 @@ mod tests {
                 Recovery::tasks(recovery),
                 &[PinTask::ResetPin1, PinTask::ResetPin2]
             );
-            assert_eq!(Recovery::initial_task(recovery, false), PinTask::ResetPin2);
+            assert_eq!(
+                Recovery::initial_task(recovery, false),
+                Some(PinTask::ResetPin2)
+            );
             assert!(PinTask::ResetPin2.available(&state));
             assert_eq!(
                 attempts_below_full(&state),
@@ -1109,7 +1153,10 @@ mod tests {
             state.puk_status = Some(status);
             let recovery = Recovery::derive(&state);
             assert_eq!(recovery, Some(Recovery::ResetPin2));
-            assert_eq!(Recovery::initial_task(recovery, false), PinTask::ResetPin2);
+            assert_eq!(
+                Recovery::initial_task(recovery, false),
+                Some(PinTask::ResetPin2)
+            );
             assert!(PinTask::ResetPin2.available(&state));
             assert!(attempts_below_full(&state).contains(&AttemptsEntry {
                 text: "PUK blocked".to_owned(),
@@ -1248,7 +1295,7 @@ mod tests {
         assert!(opens_pin_codes_automatically(&state));
         assert_eq!(
             Recovery::initial_task(None, state.pin2_requires_change_before_signing),
-            PinTask::ChangePin2
+            Some(PinTask::ChangePin2)
         );
 
         // Two tries left on a 3-try Estonian card is still above the 1-try floor.
@@ -1262,8 +1309,13 @@ mod tests {
             }]
         );
 
-        // One try left triggers critical recovery (and takes precedence over warning).
+        // One try left triggers critical recovery (and takes precedence over warning),
+        // and disables local signing before prompting for PIN 2.
         state.pin2_status = Some(PinStatus::Remaining(retries(1)));
+        state.pin2_requires_change_before_signing = false;
+        state.signature_supported = true;
+        state.pdf_documents = vec!["/documents/report.pdf".into()];
+        assert!(!can_sign(&state));
         assert_eq!(Recovery::derive(&state), Some(Recovery::ResetPin2));
         assert_eq!(pin_codes_button_tone(&state), PinCodesButtonTone::Critical);
         assert_eq!(
@@ -1271,7 +1323,37 @@ mod tests {
                 Recovery::derive(&state),
                 state.pin2_requires_change_before_signing
             ),
-            PinTask::ResetPin2
+            Some(PinTask::ResetPin2)
         );
+    }
+
+    #[test]
+    fn modal_pin2_validation_respects_card_scheme_and_declared_lengths() {
+        // Estonian card accepts 5-digit PIN 2 and rejects 4 digits.
+        let mut estonian = card(CardSource::Local);
+        estonian.report.pin_reference_scheme = PinReferenceScheme::Estonian;
+        let estonian_state = UiState {
+            reader: ReaderPresence::Card,
+            has_local_card: true,
+            selected_card_is_local: true,
+            cards: vec![estonian],
+            selected_card: Some(0),
+            ..UiState::default()
+        };
+        assert!(!pin2_entry_complete(&estonian_state, "1234"));
+        assert!(pin2_entry_complete(&estonian_state, "12345"));
+        assert_eq!(signing_pin_max_length(&estonian_state), PIN_MAX_LENGTH);
+
+        // Citizen card without EF.AOD requires at least 6 digits.
+        let citizen_state = local_card_state();
+        assert!(!pin2_entry_complete(&citizen_state, "12345"));
+        assert!(pin2_entry_complete(&citizen_state, "123456"));
+
+        // Explicit card-declared `pin_lengths` take precedence over the card's
+        // scheme fallback (here enforcing a 6-digit minimum over an Estonian card).
+        let mut overridden = estonian_state;
+        overridden.pin_lengths = Some(CardPinLengths::not_listed(PinReferenceScheme::Citizen));
+        assert!(!pin2_entry_complete(&overridden, "12345"));
+        assert!(pin2_entry_complete(&overridden, "123456"));
     }
 }

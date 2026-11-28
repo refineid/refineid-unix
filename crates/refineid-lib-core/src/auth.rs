@@ -1376,6 +1376,7 @@ mod tests {
 
     #[test]
     fn estonian_pin2_verify_refuses_unchanged_df2f_and_allows_change_and_unblock() {
+        const GET_DATA_LC: u8 = 0x05;
         const PIN_CHANGED_TAG_HI: u8 = 0xDF;
         const PIN_CHANGED_TAG_LO: u8 = 0x2F;
         const PIN_CHANGED_LEN: u8 = 0x01;
@@ -1385,10 +1386,44 @@ mod tests {
         let pin = pb(b"12345");
         let new_pin = pb(b"54321");
         let puk = pb(b"12345678");
-        let get_data = pin_container_query_apdu(PIN2_REFERENCE_ESTONIAN)
-            .expect("query builds")
-            .as_bytes()
-            .to_vec();
+        // Hard-coded EstEID 2025 GET DATA wire bytes (`00 CB 00 FF 05 A0 03 83 01 82 00`)
+        // so the test independently validates the query APDU without calling the builder.
+        let get_data = vec![
+            PLAIN_CLASS,
+            GET_DATA_INS,
+            GET_DATA_P1,
+            GET_DATA_P2,
+            GET_DATA_LC,
+            PIN_CONTAINER_TEMPLATE_TAG,
+            PIN_CONTAINER_TEMPLATE_LEN,
+            PIN_CONTAINER_REF_TAG,
+            PIN_CONTAINER_REF_LEN,
+            PIN2_REFERENCE_ESTONIAN,
+            GET_DATA_LE,
+        ];
+
+        // A 4-digit PIN 2 is rejected locally under Estonian policy (5..=12)
+        // before any APDU is transmitted.
+        let short_pin2 = pb(b"1234");
+        assert!(matches!(
+            ShouldNotTransmitTx.change_pin(&lengths, PinSlot::Pin2, short_pin2, new_pin.clone()),
+            Err(AuthError::PinPolicy(PinPolicyReason::WrongLength {
+                min: ESTONIAN_PIN2_MIN_LENGTH,
+                max: PIN_MAX_LENGTH,
+            }))
+        ));
+        assert!(matches!(
+            ShouldNotTransmitTx.reset_retry_counter(
+                &lengths,
+                PinSlot::Pin2,
+                puk.clone(),
+                pb(b"1234")
+            ),
+            Err(AuthError::PinPolicy(PinPolicyReason::WrongLength {
+                min: ESTONIAN_PIN2_MIN_LENGTH,
+                max: PIN_MAX_LENGTH,
+            }))
+        ));
 
         // Unchanged DF 2F == 00 refuses verify_pin_with_scheme without sending VERIFY.
         let mut unchanged_tx = SteppedTx {

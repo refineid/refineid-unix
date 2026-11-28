@@ -14,7 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use refineid_gui_core::controller::RefineIdController;
@@ -26,10 +26,12 @@ use refineid_gui_core::window::{
     digits_only,
 };
 use refineid_lib_core::can::{CAN_DIGITS, Can};
+use refineid_lib_core::identity::TokenSerial;
 use refineid_lib_core::pin::PinBytes;
 use refineid_rapp_core::offer::{
     PAIRING_CODE_GROUP_SIZE, PAIRING_CODE_LENGTH, pairing_code_character,
 };
+use zeroize::Zeroizing;
 
 use gtk4::gdk;
 use gtk4::gio;
@@ -62,6 +64,8 @@ const COMPACT_GAP: i32 = 4;
 const PILE_ROW_SPACING: i32 = 8;
 /// Width in characters for aligned PIN form labels.
 const FORM_LABEL_CHARS: i32 = 24;
+/// Number of credential fields in a PIN Codes task (current/PUK, new, confirm).
+const PIN_TASK_FIELDS: usize = 3;
 /// One code box's width and height.
 const CODE_BOX_WIDTH: i32 = 40;
 const CODE_BOX_HEIGHT: i32 = 48;
@@ -145,6 +149,10 @@ fn column() -> gtk4::Box {
 
 /// A masked PIN entry that keeps digits only, at most `limit` of them,
 /// named for screen readers.
+///
+/// Rust-side scratch strings are zeroized on drop; GTK's internal
+/// `GtkEntryBuffer` is cleared via `set_text("")` when inputs are submitted
+/// or dismissed (GTK manages its own C-heap buffer lifetime).
 fn pin_field(label: &str, limit: &DigitLimit) -> gtk4::PasswordEntry {
     let entry = gtk4::PasswordEntry::builder()
         .show_peek_icon(true)
@@ -153,8 +161,9 @@ fn pin_field(label: &str, limit: &DigitLimit) -> gtk4::PasswordEntry {
     name(&entry, label);
     let limit = Rc::clone(limit);
     entry.connect_changed(move |entry| {
-        let kept = digits_only(&entry.text(), limit.get());
-        if kept != entry.text().as_str() {
+        let current = entry.text();
+        let kept = Zeroizing::new(digits_only(&current, limit.get()));
+        if kept.as_str() != current.as_str() {
             entry.set_text(&kept);
             entry.set_position(-1);
         }
@@ -347,8 +356,11 @@ struct ActivationWidgets {
 struct Pin2PromptWidgets {
     window: gtk4::Window,
     entry: gtk4::PasswordEntry,
+    limit: DigitLimit,
     sign_button: gtk4::Button,
     cancel_button: gtk4::Button,
+    target_key: RefCell<Option<String>>,
+    target_serial: RefCell<Option<TokenSerial>>,
 }
 
 /// The PIN codes window.
@@ -409,9 +421,12 @@ struct Ui {
     applying: Cell<bool>,
     content: Cell<Option<WindowContent>>,
     pairing_running: Cell<bool>,
-    /// Whether the PIN codes window opened by itself for the card now in
-    /// the reader.
-    opened_for_card: Cell<bool>,
+    /// Identity key (`reader` + serial/ATR) of the local card currently shown
+    /// in the PIN codes window; transitions clear all form entries.
+    pin_codes_card_key: RefCell<Option<String>>,
+    /// Identity key of the local card for which the PIN codes window already
+    /// auto-opened once.
+    opened_for_card_key: RefCell<Option<String>>,
 }
 
 /// Presentation driver using GTK 4.
@@ -505,12 +520,6 @@ impl Ui {
             .build();
 
         let header = gtk4::HeaderBar::new();
-        let remote_switch = gtk4::ToggleButton::builder()
-            .icon_name(PHONE_ICON)
-            .tooltip_text(window::REMOTE_ACCESS)
-            .build();
-        name(&remote_switch, window::REMOTE_ACCESS);
-        header.pack_end(&remote_switch);
         window.set_titlebar(Some(&header));
 
         let root = column();
@@ -519,9 +528,9 @@ impl Ui {
         root.set_margin_start(PADDING);
         root.set_margin_end(PADDING);
 
-        // Top status row matching macOS `StatusView+Identity.swift`:
+        // Top status row matching macOS `StatusView+Identity.swift` and FLTK:
         // rounded bordered status/identity box on the left, 4 px gap,
-        // matching rounded bordered PIN Codes icon button box on the right.
+        // matching rounded bordered PIN Codes or Remote Access box on the right.
         let status_row = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
             .spacing(IDENTITY_KEY_GAP)
@@ -550,6 +559,17 @@ impl Ui {
         status_box.append(&identity);
         status_box.append(&status_ok);
 
+        let remote_switch = gtk4::ToggleButton::builder()
+            .icon_name(PHONE_ICON)
+            .tooltip_text(window::REMOTE_ACCESS)
+            .halign(gtk4::Align::End)
+            .valign(gtk4::Align::Fill)
+            .height_request(STATUS_ROW_HEIGHT)
+            .build();
+        remote_switch.add_css_class("flat");
+        remote_switch.add_css_class("pin-codes-box");
+        name(&remote_switch, window::REMOTE_ACCESS);
+
         let pin_codes_button = gtk4::Button::builder()
             .icon_name(PIN_CODES_ICON)
             .tooltip_text(window::PIN_CODES)
@@ -562,6 +582,7 @@ impl Ui {
         name(&pin_codes_button, window::PIN_CODES);
 
         status_row.append(&status_box);
+        status_row.append(&remote_switch);
         status_row.append(&pin_codes_button);
         root.append(&status_row);
 
@@ -759,7 +780,8 @@ impl Ui {
             applying: Cell::new(false),
             content: Cell::new(None),
             pairing_running: Cell::new(false),
-            opened_for_card: Cell::new(false),
+            pin_codes_card_key: RefCell::new(None),
+            opened_for_card_key: RefCell::new(None),
         });
         ui.wire(&choose, &add, &clear);
         ui
@@ -832,28 +854,38 @@ impl Ui {
         let ui = Rc::clone(self);
         self.sign.connect_clicked(move |_| ui.on_sign_clicked());
 
-        // Modal PIN 2 prompt wiring.
-        let ui = Rc::clone(self);
+        // Modal PIN 2 prompt wiring (uses Weak<Ui> to avoid Rc<Ui> retention cycles).
+        let weak: Weak<Self> = Rc::downgrade(self);
         self.pin2_prompt.entry.connect_changed(move |entry| {
-            ui.pin2_prompt
-                .sign_button
-                .set_sensitive(window::pin2_entry_complete(&entry.text()));
+            if let Some(ui) = weak.upgrade() {
+                let text = entry.text();
+                let ready = window::pin2_entry_complete(&ui.last.borrow(), &text);
+                ui.pin2_prompt.sign_button.set_sensitive(ready);
+            }
         });
-        let ui = Rc::clone(self);
-        self.pin2_prompt
-            .entry
-            .connect_activate(move |_| ui.submit_pin2_prompt());
-        let ui = Rc::clone(self);
-        self.pin2_prompt
-            .sign_button
-            .connect_clicked(move |_| ui.submit_pin2_prompt());
-        let ui = Rc::clone(self);
-        self.pin2_prompt
-            .cancel_button
-            .connect_clicked(move |_| ui.close_pin2_prompt());
-        let ui = Rc::clone(self);
+        let weak = Rc::downgrade(self);
+        self.pin2_prompt.entry.connect_activate(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.submit_pin2_prompt();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.pin2_prompt.sign_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.submit_pin2_prompt();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.pin2_prompt.cancel_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.close_pin2_prompt();
+            }
+        });
+        let weak = Rc::downgrade(self);
         self.pin2_prompt.window.connect_close_request(move |_| {
-            ui.close_pin2_prompt();
+            if let Some(ui) = weak.upgrade() {
+                ui.close_pin2_prompt();
+            }
             glib::Propagation::Stop
         });
 
@@ -911,10 +943,23 @@ impl Ui {
             return;
         }
         if state.phone_signs() {
-            self.controller
-                .handle_intent(UserIntent::SignDocuments { pin2: None });
+            self.controller.handle_intent(UserIntent::SignDocuments {
+                pin2: None,
+                expected_serial: None,
+            });
             return;
         }
+        let (Some(target_key), Some(target_serial)) = (
+            window::local_card_identity_key(&state),
+            state.card_serial.clone(),
+        ) else {
+            return;
+        };
+        self.pin2_prompt
+            .limit
+            .set(window::signing_pin_max_length(&state));
+        *self.pin2_prompt.target_key.borrow_mut() = Some(target_key);
+        *self.pin2_prompt.target_serial.borrow_mut() = Some(target_serial);
         self.pin2_prompt.entry.set_text("");
         self.pin2_prompt.sign_button.set_sensitive(false);
         self.pin2_prompt.window.present();
@@ -922,36 +967,51 @@ impl Ui {
     }
 
     fn submit_pin2_prompt(&self) {
-        let typed = self.pin2_prompt.entry.text().to_string();
-        if !window::pin2_entry_complete(&typed) {
+        let state = self.last.borrow().clone();
+        let current_key = window::local_card_identity_key(&state);
+        if !window::can_sign(&state) || current_key != *self.pin2_prompt.target_key.borrow() {
+            self.close_pin2_prompt();
             return;
         }
-        self.close_pin2_prompt();
-        if let Some(pin2) = to_pin_bytes(&typed) {
-            self.controller
-                .handle_intent(UserIntent::SignDocuments { pin2: Some(pin2) });
+        let text = self.pin2_prompt.entry.text();
+        if !window::pin2_entry_complete(&state, &text) {
+            return;
         }
+        let pin2 = to_pin_bytes(&text);
+        drop(text);
+        let expected_serial = self.pin2_prompt.target_serial.borrow_mut().take();
+        self.close_pin2_prompt();
+        let Some(pin2) = pin2 else {
+            refineid_dev_errors::report!(Gui, "modal PIN 2 conversion failed", "invalid PIN bytes");
+            return;
+        };
+        self.controller.handle_intent(UserIntent::SignDocuments {
+            pin2: Some(pin2),
+            expected_serial,
+        });
     }
 
     fn close_pin2_prompt(&self) {
         self.pin2_prompt.entry.set_text("");
+        *self.pin2_prompt.target_key.borrow_mut() = None;
+        *self.pin2_prompt.target_serial.borrow_mut() = None;
         self.pin2_prompt.sign_button.set_sensitive(false);
         self.pin2_prompt.window.set_visible(false);
     }
 
-    fn pin_entries(&self) -> [String; 3] {
+    fn pin_entries(&self) -> [Zeroizing<String>; PIN_TASK_FIELDS] {
         self.pin_codes
             .entries
             .each_ref()
-            .map(|entry| entry.text().to_string())
+            .map(|entry| Zeroizing::new(entry.text().to_string()))
     }
 
     fn update_pin_action(&self) {
         let task = self.pin_codes.task.get();
         let entries = self.pin_entries();
         let state = self.last.borrow();
-        let ready =
-            task.complete(&state, entries.each_ref().map(String::as_str)) && task.available(&state);
+        let ready = task.complete(&state, entries.each_ref().map(|entry| entry.as_str()))
+            && task.available(&state);
         self.pin_codes.action.set_sensitive(ready);
     }
 
@@ -984,7 +1044,10 @@ impl Ui {
         for entry in &self.pin_codes.entries {
             entry.set_text("");
         }
-        if !task.complete(&self.last.borrow(), entries.each_ref().map(String::as_str)) {
+        if !task.complete(
+            &self.last.borrow(),
+            entries.each_ref().map(|entry| entry.as_str()),
+        ) {
             return;
         }
         let (Some(presented), Some(new_pin)) =
@@ -1018,28 +1081,22 @@ impl Ui {
         let content = WindowContent::derive(state);
         let entered = self.content.replace(Some(content)) != Some(content);
         let pile = !state.pdf_documents.is_empty();
-        let signing_in_flight = state.busy && pile;
+        let signing_in_flight = state.signing;
 
-        if !window::can_sign(state) {
+        self.pin2_prompt
+            .limit
+            .set(window::signing_pin_max_length(state));
+        let prompt_target_changed = self.pin2_prompt.window.get_visible()
+            && window::local_card_identity_key(state) != *self.pin2_prompt.target_key.borrow();
+        if !window::can_sign(state) || prompt_target_changed {
             self.close_pin2_prompt();
         }
 
-        // The header bar's remote switch and the status row's PIN Codes button.
+        // Top status row: shows active signing progress, error + OK,
+        // saved outcome, or the cardholder / reader identity line, alongside
+        // the PIN Codes or Remote Access box.
         let opens_pin_codes = window::toolbar_opens_pin_codes(state);
-        self.remote_switch
-            .set_visible(window::toolbar_switches_remote_use(state));
-        self.remote_switch.set_active(state.remote_use);
-        self.remote_switch
-            .update_property(&[gtk4::accessible::Property::Description(
-                if state.remote_use {
-                    window::REMOTE_ON
-                } else {
-                    window::REMOTE_OFF
-                },
-            )]);
-
-        // Top status box: shows active signing progress, error + OK,
-        // saved outcome, or the cardholder / reader identity line.
+        let switches_remote = window::toolbar_switches_remote_use(state);
         let replaced = matches!(
             content,
             WindowContent::CardAccessNumber(_) | WindowContent::Activation
@@ -1049,11 +1106,25 @@ impl Ui {
         let has_result = !sign_result.is_empty();
         let show_status_message = signing_in_flight || has_error || has_result;
         let identity_text = line.text();
-        let show_status_row = !replaced && (show_status_message || !identity_text.is_empty());
+        let show_status_box =
+            has_error || (!replaced && (show_status_message || !identity_text.is_empty()));
+        let show_remote = !replaced && switches_remote && !show_status_message;
+        let show_pin_codes = !replaced && opens_pin_codes && !show_status_message;
+        let show_status_row = show_status_box || show_remote || show_pin_codes;
         self.status_row.set_visible(show_status_row);
-        self.status_box.set_visible(show_status_row);
-        self.pin_codes_button
-            .set_visible(opens_pin_codes && !show_status_message);
+        self.status_box.set_visible(show_status_box);
+        self.remote_switch.set_hexpand(!show_status_box);
+        self.remote_switch.set_visible(show_remote);
+        self.remote_switch.set_active(state.remote_use);
+        self.remote_switch
+            .update_property(&[gtk4::accessible::Property::Description(
+                if state.remote_use {
+                    window::REMOTE_ON
+                } else {
+                    window::REMOTE_OFF
+                },
+            )]);
+        self.pin_codes_button.set_visible(show_pin_codes);
 
         self.identity.remove_css_class("dim-label");
         self.identity.remove_css_class("error");
@@ -1212,13 +1283,29 @@ impl Ui {
 
     /// Updates the PIN codes window, opens it by itself once per card
     /// when a code is below the retry floor or EstEID 2025 initial PIN 2
-    /// must be changed, and closes it when the card leaves.
+    /// must be changed, clears inputs on card replacement, and closes it
+    /// when the card leaves.
     fn apply_pin_codes(&self, state: &UiState, card_here: bool) {
         let pin = &self.pin_codes;
         if !card_here {
-            self.opened_for_card.set(false);
+            *self.pin_codes_card_key.borrow_mut() = None;
+            *self.opened_for_card_key.borrow_mut() = None;
+            for entry in &pin.entries {
+                entry.set_text("");
+            }
             pin.window.set_visible(false);
             return;
+        }
+        let current_key = window::local_card_identity_key(state);
+        let card_changed = *self.pin_codes_card_key.borrow() != current_key;
+        if card_changed {
+            *self.pin_codes_card_key.borrow_mut() = current_key.clone();
+            if *self.opened_for_card_key.borrow() != current_key {
+                *self.opened_for_card_key.borrow_mut() = None;
+            }
+            for entry in &pin.entries {
+                entry.set_text("");
+            }
         }
         let recovery = Recovery::derive(state);
         self.pin_codes_button.remove_css_class("error");
@@ -1257,9 +1344,12 @@ impl Ui {
         pin.tasks.set_visible(!tasks.is_empty());
         pin.form.set_visible(!tasks.is_empty());
         let preferred = Recovery::initial_task(recovery, state.pin2_requires_change_before_signing);
-        let auto_opening =
-            window::opens_pin_codes_automatically(state) && !self.opened_for_card.get();
-        if !tasks.contains(&pin.task.get()) || auto_opening {
+        let auto_opening = window::opens_pin_codes_automatically(state)
+            && current_key.is_some()
+            && *self.opened_for_card_key.borrow() != current_key;
+        if let Some(preferred) = preferred
+            && (!tasks.contains(&pin.task.get()) || auto_opening || card_changed)
+        {
             if let Some((_, button)) = pin.task_buttons.iter().find(|(task, _)| *task == preferred)
             {
                 button.set_active(true);
@@ -1293,7 +1383,7 @@ impl Ui {
         pin.error.set_visible(!state.status_message.is_empty());
 
         if auto_opening {
-            self.opened_for_card.set(true);
+            *self.opened_for_card_key.borrow_mut() = current_key;
             pin.window.present();
         }
     }
@@ -1316,7 +1406,8 @@ fn build_pin2_prompt(parent: &gtk4::Window) -> Pin2PromptWidgets {
     heading.add_css_class("heading");
     root.append(&heading);
 
-    let entry = pin_field(window::PIN_2, &digit_limit(PinBytes::MAX_LENGTH));
+    let limit = digit_limit(PinBytes::MAX_LENGTH);
+    let entry = pin_field(window::PIN_2, &limit);
     entry.set_width_request(PIN_PROMPT_WIDTH);
     root.append(&entry);
 
@@ -1337,8 +1428,11 @@ fn build_pin2_prompt(parent: &gtk4::Window) -> Pin2PromptWidgets {
     Pin2PromptWidgets {
         window,
         entry,
+        limit,
         sign_button,
         cancel_button,
+        target_key: RefCell::new(None),
+        target_serial: RefCell::new(None),
     }
 }
 
@@ -1379,7 +1473,10 @@ fn build_activation(controller: &Arc<RefineIdController>) -> ActivationWidgets {
         let entries = entries.clone();
         let controller = Arc::clone(controller);
         move || {
-            let text: Vec<String> = entries.iter().map(|e| e.text().to_string()).collect();
+            let text: Vec<Zeroizing<String>> = entries
+                .iter()
+                .map(|e| Zeroizing::new(e.text().to_string()))
+                .collect();
             activation_complete(
                 &controller.state(),
                 &text[0],
@@ -1400,7 +1497,10 @@ fn build_activation(controller: &Arc<RefineIdController>) -> ActivationWidgets {
         if controller.state().busy {
             return;
         }
-        let text: Vec<String> = entries.iter().map(|e| e.text().to_string()).collect();
+        let text: Vec<Zeroizing<String>> = entries
+            .iter()
+            .map(|e| Zeroizing::new(e.text().to_string()))
+            .collect();
         for entry in &entries {
             entry.set_text("");
         }

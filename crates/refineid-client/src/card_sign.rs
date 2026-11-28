@@ -809,6 +809,7 @@ fn sign_chain<T: CardTransport>(
             refineid_lib_core::auth::PinStatus::Remaining(retries) if retries.is_exhausted()
         );
     if slot == SignSlot::Qualified
+        && scheme == PinReferenceScheme::Estonian
         && !pin_blocked
         && transport
             .pin2_requires_change_before_signing_with_scheme(scheme)
@@ -829,7 +830,14 @@ fn sign_chain<T: CardTransport>(
         transport
             .select_core_application(aid)
             .map_err(|e| SignErrorKind::Transport(format!("select discovered application: {e}")))?;
+    } else {
+        transport
+            .select_pkcs15_application()
+            .map_err(|e| SignErrorKind::Transport(format!("select PKCS#15 application: {e}")))?;
     }
+    // `verify_pin_with_scheme` delegates to `refineid-auth`, which re-checks
+    // the retry floor and (for EstEID 2025 PIN 2) re-reads `DF 2F` inside the
+    // selected application immediately before transmitting `VERIFY`.
     let outcome = transport
         .verify_pin_with_scheme(slot.pin_slot(), scheme, pin)
         .map_err(|e| auth_err_to_sign_kind(slot, e))?;
@@ -1404,6 +1412,65 @@ mod tests {
             &card.credential_or_sign_apdu_count(),
             &0,
             "zero credential or signing APDUs sent",
+        )
+    }
+
+    #[test]
+    fn estonian_changed_pin2_allows_two_tries_and_refuses_last_try() -> TestResult {
+        /// Two retries remaining on an Estonian card: above the 1-try floor.
+        const TWO_TRIES: u8 = 2;
+
+        // Changed DF 2F == 01 at 2 tries remaining prompts once and proceeds past VERIFY.
+        let mut allowed_card = SyntheticCard::estonian(TWO_TRIES)?;
+        allowed_card.pin2_changed = Some(true);
+        let backend = SyntheticBackend::one_reader(true, allowed_card);
+        let dir = TempDir::new("estonian-sign-two-tries")?;
+        let input = dir.write("message.txt", MESSAGE)?;
+        let (pin, asked) = counting_source();
+        let options = SignOptions {
+            input,
+            output: dir.path().join("signature.bin"),
+            pin,
+            save_cert: None,
+            reader_filter: None,
+            can: None,
+        };
+        let result = sign_with_slot(backend, SignSlot::Qualified, options);
+        check_true(
+            matches!(
+                result,
+                Err(SignErrorKind::LocalVerifyFailed(_)
+                    | SignErrorKind::UnexpectedSignatureLength(_))
+            ),
+            "changed Estonian PIN 2 at 2 tries proceeds past VERIFY",
+        )?;
+        check(&prompts(&asked), &1, "prompts once for PIN2")?;
+
+        // Changed DF 2F == 01 at 1 try remaining is refused by the retry floor before prompting.
+        let mut floored_card = SyntheticCard::estonian(TRIES_BELOW_FLOOR)?;
+        floored_card.pin2_changed = Some(true);
+        let backend = SyntheticBackend::one_reader(true, floored_card.clone());
+        let dir = TempDir::new("estonian-sign-one-try")?;
+        let input = dir.write("message.txt", MESSAGE)?;
+        let (pin, asked) = counting_source();
+        let options = SignOptions {
+            input,
+            output: dir.path().join("signature.bin"),
+            pin,
+            save_cert: None,
+            reader_filter: None,
+            can: None,
+        };
+        let result = sign_with_slot(backend, SignSlot::Qualified, options);
+        check_true(
+            matches!(result, Err(SignErrorKind::RetryFloor(_))),
+            "changed Estonian PIN 2 at 1 try refused at retry floor",
+        )?;
+        check(&prompts(&asked), &0, "never prompts at 1 try")?;
+        check(
+            &floored_card.credential_or_sign_apdu_count(),
+            &0,
+            "zero credential or signing APDUs sent at 1 try",
         )
     }
 }

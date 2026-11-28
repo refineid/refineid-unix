@@ -52,6 +52,20 @@ pub(crate) const TRIES_SERVED: u8 = 5;
 pub(crate) const TRIES_BELOW_FLOOR: u8 = 1;
 /// ISO 7816-4 GET DATA instruction byte for PIN container records.
 const GET_DATA_INS: u8 = 0xCB;
+/// Exact EstEID 2025 PIN 2 `GET DATA` query (`00 CB 00 FF 05 A0 03 83 01 82 00`).
+const ESTONIAN_PIN2_GET_DATA_APDU: &[u8] = &[
+    0x00,
+    GET_DATA_INS,
+    0x00,
+    0xFF,
+    0x05,
+    0xA0,
+    0x03,
+    0x83,
+    0x01,
+    refineid_lib_core::auth::PIN2_REFERENCE_ESTONIAN,
+    0x00,
+];
 /// First byte of the two-byte `DF 2F` PIN-changed TLV tag.
 const PIN_CHANGED_TAG_HI: u8 = 0xDF;
 /// Second byte of the two-byte `DF 2F` PIN-changed TLV tag.
@@ -213,6 +227,9 @@ impl SyntheticCard {
             };
         }
         if ins == Some(GET_DATA_INS) && self.scheme == PinReferenceScheme::Estonian {
+            if apdu != ESTONIAN_PIN2_GET_DATA_APDU {
+                return respond(Vec::new(), StatusWord::ReferenceDataNotFound);
+            }
             if let Some(changed) = self.pin2_changed {
                 let flag = if changed {
                     PIN_CHANGED_FLAG

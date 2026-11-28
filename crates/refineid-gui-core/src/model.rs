@@ -275,6 +275,8 @@ pub struct UiState {
     pub status_message: String,
     /// True if an asynchronous card inspection, PIN operation, or sign job is running.
     pub busy: bool,
+    /// True specifically while a document signing job is in flight.
+    pub signing: bool,
     /// List of detected smart cards.
     pub cards: Vec<ManagedCard>,
     /// Index of currently selected card.
@@ -354,6 +356,7 @@ impl Default for UiState {
             window_title: format!("RefineID {}", refineid_lib_core::VERSION),
             status_message: String::new(),
             busy: false,
+            signing: false,
             cards: Vec::new(),
             selected_card: None,
             card_serial: None,
@@ -433,6 +436,10 @@ pub enum UserIntent {
         /// `None` when the paired phone signs, which takes PIN 2 on its
         /// own screen.
         pin2: Option<PinBytes>,
+        /// Token serial of the local card for which the user opened the
+        /// modal PIN 2 prompt; verified before touching PC/SC so a card swap
+        /// while the prompt is open cannot present Card A's PIN to Card B.
+        expected_serial: Option<TokenSerial>,
     },
     /// Pair with the phone showing this code.
     StartPairing {

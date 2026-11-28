@@ -243,6 +243,50 @@ pub trait Pkcs15Ops: CardTransport {
         Ok(crate::cert_state::CertDer::new(cert.as_bytes().to_vec()))
     }
 
+    /// Discover the authentication profile for an ISO/IEC 7816-15 application
+    /// identified by `aid` without traversing MF (`EF.DIR`).
+    ///
+    /// Leaves `aid` selected on success.
+    ///
+    /// # Errors
+    /// Transport failures, status errors, or malformed/ambiguous directory files.
+    #[inline]
+    fn discover_authentication_profile(
+        &mut self,
+        aid: &Aid,
+    ) -> Result<DiscoveredAuthenticationProfile, Pkcs15Error<TxError<Self>>>
+    where
+        Self: Sized,
+    {
+        refineid_pkcs15::Pkcs15Ops::discover_authentication_profile(
+            &mut crate::auth::CoreReads(self),
+            aid,
+        )
+        .map_err(map_core_pkcs15_error)
+    }
+
+    /// Discover the qualified-signature profile for an ISO/IEC 7816-15
+    /// application identified by `aid` without traversing MF (`EF.DIR`).
+    ///
+    /// Leaves `aid` selected on success.
+    ///
+    /// # Errors
+    /// Transport failures, status errors, or malformed/ambiguous directory files.
+    #[inline]
+    fn discover_qualified_signature_profile(
+        &mut self,
+        aid: &Aid,
+    ) -> Result<DiscoveredQualifiedSignatureProfile, Pkcs15Error<TxError<Self>>>
+    where
+        Self: Sized,
+    {
+        refineid_pkcs15::Pkcs15Ops::discover_qualified_signature_profile(
+            &mut crate::auth::CoreReads(self),
+            aid,
+        )
+        .map_err(map_core_pkcs15_error)
+    }
+
     /// Discover the Estonian eID authentication profile via `refineid-core`'s
     /// ISO/IEC 7816-15 directory discovery (`EF.DIR` -> `EF.ODF` -> `EF.CDF` +
     /// `EF.PrKDF` -> `EF.AOD`).
@@ -289,9 +333,15 @@ pub trait Pkcs15Ops: CardTransport {
     /// through ISO/IEC 7816-15 directory discovery (Estonian eID), return the
     /// discovered qualified-signature profile as well.
     ///
+    /// Propagates transport, security, and DER parse errors from an existing
+    /// primary slot immediately; falls back to ISO/IEC 7816-15 discovery and
+    /// then `CertSlot::SignatureAlt` only when a slot is absent or a
+    /// non-transport discovery read fails.
+    ///
     /// # Errors
-    /// Propagates transport errors immediately; returns the last card/format
-    /// error if no qualified-signature certificate slot or discovered profile exists.
+    /// Propagates transport, security, or parse errors on the primary slot
+    /// immediately; returns the last card/format error if no qualified-signature
+    /// certificate slot or discovered profile exists.
     #[inline]
     fn read_qualified_certificate_and_profile(
         &mut self,
@@ -307,15 +357,18 @@ pub trait Pkcs15Ops: CardTransport {
     {
         match self.read_certificate(CertSlot::Signature) {
             Ok(cert) => return Ok((cert, None)),
-            Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
+            Err(err) if !is_slot_absent_error(&err) => return Err(err),
             Err(_) => {}
         }
         match self.discover_estonian_qualified_signature_profile() {
-            Ok(profile) => {
-                let cert = self.read_certificate_at(profile.sign_cert_path())?;
-                self.select_core_application(profile.application_aid())?;
-                return Ok((cert, Some(profile)));
-            }
+            Ok(profile) => match self.read_certificate_at(profile.sign_cert_path()) {
+                Ok(cert) => {
+                    self.select_core_application(profile.application_aid())?;
+                    return Ok((cert, Some(profile)));
+                }
+                Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
+                Err(_) => {}
+            },
             Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
             Err(_) => {}
         }
@@ -360,9 +413,15 @@ pub trait Pkcs15Ops: CardTransport {
     /// ISO/IEC 7816-15 directory discovery (Estonian eID), return the
     /// discovered authentication profile as well.
     ///
+    /// Propagates transport, security, and DER parse errors from an existing
+    /// primary slot immediately; falls back to ISO/IEC 7816-15 discovery and
+    /// then `CertSlot::AuthenticationAlt` only when a slot is absent or a
+    /// non-transport discovery read fails.
+    ///
     /// # Errors
-    /// Propagates transport errors immediately; returns the last card/format
-    /// error if no authentication certificate slot or discovered profile exists.
+    /// Propagates transport, security, or parse errors on the primary slot
+    /// immediately; returns the last card/format error if no authentication
+    /// certificate slot or discovered profile exists.
     #[inline]
     fn read_authentication_certificate_and_profile(
         &mut self,
@@ -378,15 +437,18 @@ pub trait Pkcs15Ops: CardTransport {
     {
         match self.read_certificate(CertSlot::Authentication) {
             Ok(cert) => return Ok((cert, None)),
-            Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
+            Err(err) if !is_slot_absent_error(&err) => return Err(err),
             Err(_) => {}
         }
         match self.discover_estonian_authentication_profile() {
-            Ok(profile) => {
-                let cert = self.read_certificate_at(profile.auth_cert_path())?;
-                self.select_core_application(profile.application_aid())?;
-                return Ok((cert, Some(profile)));
-            }
+            Ok(profile) => match self.read_certificate_at(profile.auth_cert_path()) {
+                Ok(cert) => {
+                    self.select_core_application(profile.application_aid())?;
+                    return Ok((cert, Some(profile)));
+                }
+                Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
+                Err(_) => {}
+            },
             Err(Pkcs15Error::Transport(err)) => return Err(Pkcs15Error::Transport(err)),
             Err(_) => {}
         }
@@ -426,6 +488,22 @@ pub trait Pkcs15Ops: CardTransport {
 }
 
 impl<T: CardTransport + ?Sized> Pkcs15Ops for T {}
+
+/// Whether a PKCS#15 certificate read failure means the fixed slot is absent
+/// on the card (so fallback to directory discovery or an alternate slot is
+/// appropriate) rather than a transport, security-channel, or DER parse error.
+fn is_slot_absent_error<E>(error: &Pkcs15Error<E>) -> bool {
+    matches!(
+        error,
+        Pkcs15Error::Sw(sw)
+            if matches!(
+                StatusWord::from_u16(*sw),
+                StatusWord::FileNotFound
+                    | StatusWord::ReferenceDataNotFound
+                    | StatusWord::WrongParametersP1P2
+            )
+    )
+}
 
 /// Lift a `refineid-core` [`refineid_pkcs15::Pkcs15Error`] through the
 /// `CoreReads` bridge into this crate's [`Pkcs15Error`].
@@ -1331,6 +1409,66 @@ mod tests {
             TEST_DISCOVERED_KEY_REF
         );
         assert_eq!(profile.pin1().reference(), TEST_PIN1_REF);
+    }
+
+    #[test]
+    fn read_qualified_certificate_propagates_primary_parse_error_and_preserves_alt_fallback() {
+        const TAG_ASN1_SEQUENCE: u8 = 0x30;
+        const TAG_ASN1_NULL: u8 = 0x05;
+        const INDEFINITE_DER_LEN: u8 = 0x80;
+        const SHORT_TLV_HEADER_LEN: usize = 2;
+
+        fn ber_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(value.len().saturating_add(SHORT_TLV_HEADER_LEN));
+            out.push(tag);
+            out.push(u8::try_from(value.len()).expect("short DER length"));
+            out.extend_from_slice(value);
+            out
+        }
+
+        let read_chunk = read_core_chunk_wire();
+        let fnf = response_with_sw(&[], StatusWord::FileNotFound);
+        let eof_with = |body: &[u8]| response_with_sw(body, StatusWord::EndOfFile);
+        let select_mf = select_any_wire(FileId::MF);
+        let select_esign = super::esign_wire::select_esign_by_name().into_bytes();
+
+        // Case 1: Primary Signature slot exists under DF.ESIGN but holds
+        // malformed DER -> propagate InvalidData instead of masking it via fallback.
+        let mut malformed_tx = ScriptedTransport::new(vec![
+            (select_mf.clone(), ok(&[])),
+            (select_esign.clone(), ok(&[])),
+            (select_ef_wire(super::EF_SIGN_CERT_FID), ok(&[])),
+            (
+                read_chunk.clone(),
+                eof_with(&[TAG_ASN1_SEQUENCE, INDEFINITE_DER_LEN]),
+            ),
+        ]);
+        assert!(matches!(
+            malformed_tx.read_qualified_certificate_and_profile(),
+            Err(super::Pkcs15Error::InvalidData(_))
+        ));
+
+        // Case 2: Primary Signature slot is absent and EF.DIR is absent ->
+        // falls back cleanly to CertSlot::SignatureAlt (DF.ESIGN / EF.4335).
+        let alt_cert = ber_tlv(TAG_ASN1_SEQUENCE, &ber_tlv(TAG_ASN1_NULL, &[]));
+        let mut alt_tx = ScriptedTransport::new(vec![
+            (select_mf.clone(), ok(&[])),
+            (select_esign.clone(), ok(&[])),
+            (select_ef_wire(super::EF_SIGN_CERT_FID), fnf.clone()),
+            (select_any_wire(super::EF_SIGN_CERT_FID), fnf.clone()),
+            (select_mf.clone(), ok(&[])),
+            (select_ef_wire(refineid_pkcs15::EF_DIR_FID), fnf.clone()),
+            (select_any_wire(refineid_pkcs15::EF_DIR_FID), fnf),
+            (select_mf, ok(&[])),
+            (select_esign, ok(&[])),
+            (select_ef_wire(super::EF_SIGN_CERT_ALT_FID), ok(&[])),
+            (read_chunk, eof_with(&alt_cert)),
+        ]);
+        let (der, profile) = alt_tx
+            .read_qualified_certificate_and_profile()
+            .expect("falls back to SignatureAlt");
+        assert_eq!(der.as_bytes(), alt_cert.as_slice());
+        assert!(profile.is_none());
     }
 
     type ReaderScript = Vec<(Vec<u8>, ResponseApdu)>;

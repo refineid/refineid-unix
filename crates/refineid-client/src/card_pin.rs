@@ -327,9 +327,9 @@ fn auth_to_card_pin(e: AuthError<impl fmt::Display>) -> CardPinError {
         AuthError::Transport(t) => CardPinError::Transport(format!("{t}")),
         AuthError::PinPolicy(r) => CardPinError::PinPolicy(r),
         AuthError::RetryFloor(refusal) => CardPinError::RetryFloor(refusal),
-        AuthError::Pin2ChangeRequired => {
-            CardPinError::Transport("Change PIN 2 so you can sign documents.".to_owned())
-        }
+        AuthError::Pin2ChangeRequired => CardPinError::Transport(
+            "unexpected PIN 2 verification precondition during PIN management".to_owned(),
+        ),
         AuthError::UnsupportedSlot { scheme, slot } => {
             CardPinError::Transport(format!("{slot:?} is not supported under {scheme:?}"))
         }
@@ -606,11 +606,7 @@ fn change_gate(
 /// attempts above the retry floor. Where the PIN changed flag is not
 /// readable a blocked PIN and a never-set PIN read the same, and the
 /// PUK resets either, so the card answers for the PIN itself.
-fn unblock_gate(
-    _slot: PinManageSlot,
-    puk: Option<PukStatus>,
-    numbering: PinReferenceScheme,
-) -> Result<(), CardPinError> {
+fn unblock_gate(puk: Option<PukStatus>, numbering: PinReferenceScheme) -> Result<(), CardPinError> {
     puk_gate(puk, numbering)
 }
 
@@ -702,7 +698,6 @@ pub(crate) fn probe_unblock_gate_for_cli(
         .map_err(|error| CardPinError::Pkcs15Select(format!("{error}")))?;
     re_verify_session(&mut transport, ctx.bound_serial())?;
     unblock_gate(
-        slot,
         transport.puk_status_with_scheme(ctx.numbering()).ok(),
         ctx.numbering(),
     )?;
@@ -821,11 +816,7 @@ pub fn unblock_pin_first(
 
     let slot = options.slot.as_pin_slot();
     let numbering = ctx.numbering();
-    unblock_gate(
-        options.slot,
-        transport.puk_status_with_scheme(numbering).ok(),
-        numbering,
-    )?;
+    unblock_gate(transport.puk_status_with_scheme(numbering).ok(), numbering)?;
 
     re_verify_session(&mut transport, ctx.bound_serial())?;
 
@@ -1969,12 +1960,7 @@ mod gate_tests {
     fn a_puk_reset_is_allowed_while_the_puk_is_served() -> TestResult {
         for &puk in SERVED {
             check_true(
-                unblock_gate(
-                    PinManageSlot::Pin1,
-                    Some(puk_remaining(puk)?),
-                    PinReferenceScheme::Citizen,
-                )
-                .is_ok(),
+                unblock_gate(Some(puk_remaining(puk)?), PinReferenceScheme::Citizen).is_ok(),
                 "PUK reset",
             )?;
         }
@@ -1987,11 +1973,7 @@ mod gate_tests {
     #[test]
     fn a_puk_reset_is_refused_at_one_puk_try() -> TestResult {
         for &puk in PUK_LAST_TRIES {
-            let refused = unblock_gate(
-                PinManageSlot::Pin1,
-                Some(puk_remaining(puk)?),
-                PinReferenceScheme::Citizen,
-            );
+            let refused = unblock_gate(Some(puk_remaining(puk)?), PinReferenceScheme::Citizen);
             check_true(
                 matches!(refused, Err(CardPinError::RetryFloor(_))),
                 "below the floor",
@@ -2013,7 +1995,7 @@ mod gate_tests {
         ] {
             check_true(
                 matches!(
-                    unblock_gate(PinManageSlot::Pin1, puk, PinReferenceScheme::Citizen),
+                    unblock_gate(puk, PinReferenceScheme::Citizen),
                     Err(CardPinError::RetryFloor(_))
                 ),
                 "refused",
@@ -2033,7 +2015,7 @@ mod gate_tests {
             Some(PukStatus::Invalidated),
         ] {
             check_true(
-                unblock_gate(PinManageSlot::Pin1, puk, PinReferenceScheme::Citizen).is_ok(),
+                unblock_gate(puk, PinReferenceScheme::Citizen).is_ok(),
                 "served",
             )?;
         }
@@ -2057,7 +2039,6 @@ mod gate_tests {
         )?;
         check_true(
             unblock_gate(
-                PinManageSlot::Pin1,
                 Some(puk_remaining(PIN_TRY_LIMIT)?),
                 PinReferenceScheme::Organizational,
             )
@@ -2068,7 +2049,6 @@ mod gate_tests {
             check_true(
                 matches!(
                     unblock_gate(
-                        PinManageSlot::Pin1,
                         Some(puk_remaining(puk)?),
                         PinReferenceScheme::Organizational,
                     ),
@@ -2128,7 +2108,9 @@ mod gate_tests {
     }
 
     #[test]
-    fn estonian_pin2_management_gates_fail_closed_and_pin1_uses_three_try_scale() -> TestResult {
+    fn estonian_pin_management_gates_use_three_try_scale_and_allow_pin2() -> TestResult {
+        const TWO_TRIES: u8 = 2;
+        const ONE_TRY: u8 = 1;
         let estonian_limit = PinReferenceScheme::Estonian.pin_retry_limit();
         check_true(
             change_gate(
@@ -2152,24 +2134,48 @@ mod gate_tests {
             ),
             "Estonian PIN1 above 3-try limit is refused as unreadable",
         )?;
+        // Estonian PIN 2 readiness has no FINEID activation scheme (Undecided),
+        // so changing an unchanged initial PIN 2 passes at 3 or 2 tries and stops at 1.
+        let estonian_pin2_readiness =
+            PinReadiness::judge(None, None, Some(remaining(estonian_limit)?));
         check_true(
-            change_gate(
-                PinManageSlot::Pin2,
-                PinReadiness::Undecided,
-                Some(remaining(estonian_limit)?),
-                PinReferenceScheme::Estonian,
-            )
-            .is_ok(),
-            "Estonian PIN2 change is served at 3 tries",
+            estonian_pin2_readiness == PinReadiness::Undecided,
+            "Estonian PIN2 readiness never looks unactivated",
+        )?;
+        for tries in [estonian_limit, TWO_TRIES] {
+            check_true(
+                change_gate(
+                    PinManageSlot::Pin2,
+                    estonian_pin2_readiness,
+                    Some(remaining(tries)?),
+                    PinReferenceScheme::Estonian,
+                )
+                .is_ok(),
+                "Estonian PIN2 change is served at 3 or 2 tries",
+            )?;
+            check_true(
+                unblock_gate(Some(puk_remaining(tries)?), PinReferenceScheme::Estonian).is_ok(),
+                "Estonian PIN2 unblock is served at 3 or 2 PUK tries",
+            )?;
+        }
+        check_true(
+            matches!(
+                change_gate(
+                    PinManageSlot::Pin2,
+                    estonian_pin2_readiness,
+                    Some(remaining(ONE_TRY)?),
+                    PinReferenceScheme::Estonian,
+                ),
+                Err(CardPinError::RetryFloor(_))
+            ),
+            "Estonian PIN2 change refused at 1 try",
         )?;
         check_true(
-            unblock_gate(
-                PinManageSlot::Pin2,
-                Some(puk_remaining(estonian_limit)?),
-                PinReferenceScheme::Estonian,
-            )
-            .is_ok(),
-            "Estonian PIN2 unblock is served at 3 PUK tries",
+            matches!(
+                unblock_gate(Some(puk_remaining(ONE_TRY)?), PinReferenceScheme::Estonian),
+                Err(CardPinError::RetryFloor(_))
+            ),
+            "Estonian PIN2 unblock refused at 1 PUK try",
         )?;
 
         struct NeverTransmitting;

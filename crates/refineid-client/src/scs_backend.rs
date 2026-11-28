@@ -397,7 +397,7 @@ where
         let scheme = transport
             .resolve_pin_reference_scheme()
             .map_err(|_| BackendFailure::SigningUnavailable("sign chain failed".to_owned()))?;
-        let (key_ref, discovered_aid) = match request.purpose {
+        let (key_ref, discovered_aid, discovered_leaf) = match request.purpose {
             SignPurpose::Authentication if scheme == PinReferenceScheme::Estonian => {
                 let profile = transport
                     .discover_estonian_authentication_profile()
@@ -406,12 +406,28 @@ where
                             "authentication profile unavailable".to_owned(),
                         )
                     })?;
+                let leaf = transport
+                    .read_certificate_at(profile.auth_cert_path())
+                    .map_err(|_| {
+                        BackendFailure::SigningUnavailable(
+                            "card certificate unavailable".to_owned(),
+                        )
+                    })?
+                    .as_bytes()
+                    .to_vec();
+                let aid = profile.application_aid().clone();
+                if transport.select_core_application(&aid).is_err() {
+                    return Err(BackendFailure::SigningUnavailable(
+                        "select application".to_owned(),
+                    ));
+                }
                 (
                     KeyRef::discovered_auth(profile.auth_key_reference()),
-                    Some(profile.application_aid().clone()),
+                    Some(aid),
+                    Some(leaf),
                 )
             }
-            SignPurpose::Authentication => (KeyRef::Auth, None),
+            SignPurpose::Authentication => (KeyRef::Auth, None, None),
             SignPurpose::Qualified if scheme == PinReferenceScheme::Estonian => {
                 let profile = transport
                     .discover_estonian_qualified_signature_profile()
@@ -420,9 +436,25 @@ where
                             "qualified signature profile unavailable".to_owned(),
                         )
                     })?;
+                let leaf = transport
+                    .read_certificate_at(profile.sign_cert_path())
+                    .map_err(|_| {
+                        BackendFailure::SigningUnavailable(
+                            "card certificate unavailable".to_owned(),
+                        )
+                    })?
+                    .as_bytes()
+                    .to_vec();
+                let aid = profile.application_aid().clone();
+                if transport.select_core_application(&aid).is_err() {
+                    return Err(BackendFailure::SigningUnavailable(
+                        "select application".to_owned(),
+                    ));
+                }
                 (
                     KeyRef::discovered_qualified(profile.sign_key_reference()),
-                    Some(profile.application_aid().clone()),
+                    Some(aid),
+                    Some(leaf),
                 )
             }
             SignPurpose::Qualified => (
@@ -433,6 +465,7 @@ where
                             "qualified signing is not supported for this card".to_owned(),
                         )
                     })?,
+                None,
                 None,
             ),
         };
@@ -463,7 +496,10 @@ where
                 status,
                 refineid_lib_core::auth::PinStatus::Remaining(retries) if retries.is_exhausted()
             );
-        if request.purpose == SignPurpose::Qualified && !pin_blocked {
+        if request.purpose == SignPurpose::Qualified
+            && scheme == PinReferenceScheme::Estonian
+            && !pin_blocked
+        {
             match transport.pin2_requires_change_before_signing_with_scheme(scheme) {
                 Ok(true) => {
                     return Err(BackendFailure::CredentialRefused(
@@ -471,7 +507,8 @@ where
                     ));
                 }
                 Ok(false) => {}
-                Err(_) => {
+                Err(err) => {
+                    eprintln!("scs: PIN 2 state check failed: {err}");
                     return Err(BackendFailure::SigningUnavailable(
                         "sign chain failed".to_owned(),
                     ));
@@ -479,9 +516,21 @@ where
             }
         }
         // A signature always reads what it signs with from the card;
-        // the cache is refreshed, never trusted blindly.
-        let leaf = self.refresh_leaf(&mut transport, request.purpose)?;
-        let bound = live_token_serial(&mut transport)?;
+        // the cache is refreshed, never trusted blindly. When an Estonian
+        // profile was already discovered above, reuse its matched leaf rather
+        // than re-probing fixed FINEID slots.
+        let (leaf, bound) = match discovered_leaf {
+            Some(leaf) => {
+                let bound = live_token_serial(&mut transport)?;
+                self.store_cached_leaf(bound.clone(), request.purpose, &leaf);
+                (leaf, bound)
+            }
+            None => {
+                let leaf = self.refresh_leaf(&mut transport, request.purpose)?;
+                let bound = live_token_serial(&mut transport)?;
+                (leaf, bound)
+            }
+        };
         let prompt_digest = request.effective_digest();
         let pin = self.ask(
             slot,
@@ -494,13 +543,19 @@ where
                 crate::card_sign::CARD_CHANGED_DURING_PROMPT.to_owned(),
             ));
         }
-        if let Some(aid) = discovered_aid.as_ref()
-            && transport.select_core_application(aid).is_err()
-        {
+        if let Some(aid) = discovered_aid.as_ref() {
+            if transport.select_core_application(aid).is_err() {
+                return Err(BackendFailure::SigningUnavailable(
+                    "select application".to_owned(),
+                ));
+            }
+        } else if transport.select_pkcs15_application().is_err() {
             return Err(BackendFailure::SigningUnavailable(
                 "select application".to_owned(),
             ));
         }
+        // `verify_pin_with_scheme` re-checks the retry floor and (for EstEID
+        // 2025 PIN 2) re-reads `DF 2F` inside `refineid-auth` before `VERIFY`.
         match transport
             .verify_pin_with_scheme(slot, scheme, pin)
             .map_err(|err| match err {
@@ -598,6 +653,41 @@ where
     B: ReaderBackend,
     B::Transport: CardTransport,
 {
+    /// Store `leaf` in the serial-bound cache for `purpose`.
+    fn store_cached_leaf(
+        &self,
+        live_serial: Option<TokenSerial>,
+        purpose: SignPurpose,
+        leaf: &[u8],
+    ) {
+        if let Ok(mut held) = self.cached_card.lock() {
+            if let Some(cached) = held.as_mut()
+                && live_serial.is_some()
+                && cached.serial == live_serial
+            {
+                match purpose {
+                    SignPurpose::Authentication => cached.auth_leaf = Some(leaf.to_vec()),
+                    SignPurpose::Qualified => cached.qualified_leaf = Some(leaf.to_vec()),
+                }
+                return;
+            }
+            if live_serial.is_some() {
+                let mut new_cached = CachedCard {
+                    serial: live_serial,
+                    auth_leaf: None,
+                    qualified_leaf: None,
+                };
+                match purpose {
+                    SignPurpose::Authentication => new_cached.auth_leaf = Some(leaf.to_vec()),
+                    SignPurpose::Qualified => new_cached.qualified_leaf = Some(leaf.to_vec()),
+                }
+                *held = Some(new_cached);
+            } else {
+                *held = None;
+            }
+        }
+    }
+
     /// Read the slot's leaf in the ceremony session and refresh the
     /// cache.
     fn refresh_leaf(
@@ -607,32 +697,7 @@ where
     ) -> Result<Vec<u8>, BackendFailure> {
         let leaf = read_card_leaf(transport, purpose)?;
         let live_serial = live_token_serial(transport)?;
-        if let Ok(mut held) = self.cached_card.lock() {
-            if let Some(cached) = held.as_mut()
-                && live_serial.is_some()
-                && cached.serial == live_serial
-            {
-                match purpose {
-                    SignPurpose::Authentication => cached.auth_leaf = Some(leaf.clone()),
-                    SignPurpose::Qualified => cached.qualified_leaf = Some(leaf.clone()),
-                }
-                return Ok(leaf);
-            }
-            if live_serial.is_some() {
-                let mut new_cached = CachedCard {
-                    serial: live_serial,
-                    auth_leaf: None,
-                    qualified_leaf: None,
-                };
-                match purpose {
-                    SignPurpose::Authentication => new_cached.auth_leaf = Some(leaf.clone()),
-                    SignPurpose::Qualified => new_cached.qualified_leaf = Some(leaf.clone()),
-                }
-                *held = Some(new_cached);
-            } else {
-                *held = None;
-            }
-        }
+        self.store_cached_leaf(live_serial, purpose, &leaf);
         Ok(leaf)
     }
 }

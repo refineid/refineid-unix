@@ -205,6 +205,11 @@ impl CardCheckReport {
     /// Whether this card requires changing its initial Signature PIN 2 before
     /// document signing is allowed (EstEID 2025 `DF 2F == 00`), while PIN 2
     /// is not already blocked or exhausted.
+    ///
+    /// An unreadable `DF 2F` flag (`pin2_changed == None`, e.g. on pre-2025
+    /// EstEID cards that do not expose the Thales PIN container) returns
+    /// `false`; the live signing path always re-queries `DF 2F` directly
+    /// before `VERIFY` and propagates transport errors without spending a try.
     #[must_use]
     pub const fn pin2_requires_change_before_signing(&self) -> bool {
         let pin2_blocked = matches!(self.pin2, Some(PinStatus::Locked))
@@ -652,7 +657,14 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
     secure_channel: bool,
 ) -> Result<Pkcs15Section, CardCheckError> {
     let token_info = transport.read_token_info().unwrap_or_default();
-    let slot_ders = read_all_cert_slots(transport, secure_channel)?;
+    // Resolve credential reference numbering first (citizen S1 v4.2,
+    // organizational S4-2 v4.0, or EstEID 2025) so certificate discovery
+    // only probes Estonian directories on Estonian cards and preserves the
+    // PACE secure channel for FINEID cards.
+    let pin_reference_scheme = transport
+        .resolve_pin_reference_scheme()
+        .unwrap_or(PinReferenceScheme::Citizen);
+    let slot_ders = read_all_cert_slots(transport, secure_channel, pin_reference_scheme)?;
     // PIN status probes (counter-safe empty-Lc VERIFY form).
     // Best-effort; failure surfaces as `None`.
     //
@@ -662,13 +674,6 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
     // make the next protected command fail with 6999, so PUK
     // and the DF.5016-only policy/changed probes stay disabled
     // on a secure channel.
-    // The reference numbering is the card's to declare: an
-    // organization card (FINEID S4-2 v4.0 §4.2) numbers its
-    // credentials by SDO identifier, not the citizen S1 v4.2
-    // references. Resolution is itself two counter-safe probes.
-    let pin_reference_scheme = transport
-        .resolve_pin_reference_scheme()
-        .unwrap_or(PinReferenceScheme::Citizen);
     let pin1 = transport
         .pin_status_with_scheme(PinSlot::Pin1, pin_reference_scheme)
         .ok();
@@ -733,6 +738,7 @@ fn read_pkcs15_section<T: refineid_lib_core::transport::CardTransport>(
 fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
     transport: &mut T,
     secure_channel: bool,
+    pin_reference_scheme: PinReferenceScheme,
 ) -> Result<Vec<SlotDer>, CardCheckError> {
     let mut slot_ders: Vec<SlotDer> = Vec::new();
     for slot in refineid_lib_core::pkcs15::ALL_CERT_SLOTS {
@@ -765,40 +771,73 @@ fn read_all_cert_slots<T: refineid_lib_core::transport::CardTransport>(
             }
         }
     }
-    let mut estonian_discovered = false;
-    if !slot_ders
-        .iter()
-        .any(|entry| entry.slot == CertSlot::Authentication)
-        && let Ok(profile) = transport.discover_estonian_authentication_profile()
-        && let Ok(der) = transport.read_certificate_at(profile.auth_cert_path())
-    {
-        transport
-            .select_core_application(profile.application_aid())
-            .map_err(|e| CardCheckError::CertRead(e.to_string()))?;
-        let discovered_fid = Some(*profile.auth_cert_path().file().as_bytes());
-        slot_ders.push(SlotDer {
-            slot: CertSlot::Authentication,
-            discovered_fid,
-            der,
-        });
-        estonian_discovered = true;
-    }
-    if (!secure_channel || estonian_discovered)
-        && !slot_ders
+    if pin_reference_scheme == PinReferenceScheme::Estonian {
+        let standard_aid = refineid_lib_core::apdu::primitives::Aid::from_slice(
+            refineid_lib_core::pkcs15::PKCS15_AID,
+        )
+        .ok();
+        if !slot_ders
+            .iter()
+            .any(|entry| entry.slot == CertSlot::Authentication)
+        {
+            // Over PACE, stay inside PKCS15_AID (`EF.ODF`) without `SELECT MF`
+            // (`EF.DIR`). Over contact, fall back to `EF.DIR` discovery as well.
+            let profile = standard_aid
+                .as_ref()
+                .and_then(|aid| transport.discover_authentication_profile(aid).ok())
+                .or_else(|| {
+                    (!secure_channel)
+                        .then(|| transport.discover_estonian_authentication_profile().ok())
+                        .flatten()
+                });
+            if let Some(profile) = profile
+                && let Ok(der) = transport.read_certificate_at(profile.auth_cert_path())
+            {
+                transport
+                    .select_core_application(profile.application_aid())
+                    .map_err(|e| CardCheckError::CertRead(e.to_string()))?;
+                let discovered_fid = Some(*profile.auth_cert_path().file().as_bytes());
+                slot_ders.push(SlotDer {
+                    slot: CertSlot::Authentication,
+                    discovered_fid,
+                    der,
+                });
+            } else {
+                let _ = transport.select_pkcs15_application();
+            }
+        }
+        if !slot_ders
             .iter()
             .any(|entry| entry.slot == CertSlot::Signature)
-        && let Ok(profile) = transport.discover_estonian_qualified_signature_profile()
-        && let Ok(der) = transport.read_certificate_at(profile.sign_cert_path())
-    {
-        transport
-            .select_core_application(profile.application_aid())
-            .map_err(|e| CardCheckError::CertRead(e.to_string()))?;
-        let discovered_fid = Some(*profile.sign_cert_path().file().as_bytes());
-        slot_ders.push(SlotDer {
-            slot: CertSlot::Signature,
-            discovered_fid,
-            der,
-        });
+        {
+            let profile = standard_aid
+                .as_ref()
+                .and_then(|aid| transport.discover_qualified_signature_profile(aid).ok())
+                .or_else(|| {
+                    (!secure_channel)
+                        .then(|| {
+                            transport
+                                .discover_estonian_qualified_signature_profile()
+                                .ok()
+                        })
+                        .flatten()
+                });
+            if let Some(profile) = profile
+                && let Ok(der) = transport.read_certificate_at(profile.sign_cert_path())
+            {
+                transport
+                    .select_core_application(profile.application_aid())
+                    .map_err(|e| CardCheckError::CertRead(e.to_string()))?;
+                let discovered_fid = Some(*profile.sign_cert_path().file().as_bytes());
+                slot_ders.push(SlotDer {
+                    slot: CertSlot::Signature,
+                    discovered_fid,
+                    der,
+                });
+            } else {
+                let _ = transport.select_pkcs15_application();
+            }
+        }
     }
     Ok(slot_ders)
 }
