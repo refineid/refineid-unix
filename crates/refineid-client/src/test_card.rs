@@ -188,8 +188,6 @@ const SHORT_TLV_OVERHEAD: usize = 2;
 const UNSET_KEY_REF: u8 = 0x00;
 /// Status word returned when an MF selection violates a PACE secure channel.
 const PACE_CHANNEL_LOST_SW: u16 = 0x6999;
-/// SELECT P1 value for select by DF name / AID (`04`).
-const SELECT_P1_AID: u8 = 0x04;
 /// Extra leading PIN-counter TLV emitted before `DF 2F` in EstEID GET DATA.
 const TAG_PIN_COUNTER_HI: u8 = 0xDF;
 const TAG_PIN_COUNTER_LO: u8 = 0x21;
@@ -517,8 +515,8 @@ impl SyntheticCard {
                 .get(APDU_DATA_INDEX..APDU_DATA_INDEX.saturating_add(data_len))
                 .unwrap_or(&[]);
             if self.forbid_mf_select
-                && matches!(p1, Some(SELECT_P1_MF_OR_FID | SELECT_P1_AID))
-                && data == FID_MF
+                && (data.starts_with(&FID_MF)
+                    || (p1 == Some(SELECT_P1_MF_OR_FID) && data.is_empty()))
             {
                 return respond(Vec::new(), StatusWord::from_u16(PACE_CHANNEL_LOST_SW));
             }
@@ -532,16 +530,15 @@ impl SyntheticCard {
                 self.selected_file = SelectedFile::PrKdf;
             } else if self.scheme == PinReferenceScheme::Estonian && data == FID_AOD {
                 self.selected_file = SelectedFile::Aod;
-            } else if self.scheme == PinReferenceScheme::Estonian
-                && p1 == Some(SELECT_P1_ABS_PATH)
-                && data == ESTONIAN_AUTH_CERT_PATH
+            } else if self.scheme == PinReferenceScheme::Estonian && p1 == Some(SELECT_P1_ABS_PATH)
             {
-                self.selected_file = SelectedFile::AuthCertificate;
-            } else if self.scheme == PinReferenceScheme::Estonian
-                && p1 == Some(SELECT_P1_ABS_PATH)
-                && data == ESTONIAN_SIGN_CERT_PATH
-            {
-                self.selected_file = SelectedFile::SignCertificate;
+                if data == ESTONIAN_AUTH_CERT_PATH {
+                    self.selected_file = SelectedFile::AuthCertificate;
+                } else if data == ESTONIAN_SIGN_CERT_PATH {
+                    self.selected_file = SelectedFile::SignCertificate;
+                } else {
+                    return respond(Vec::new(), StatusWord::FileNotFound);
+                }
             } else {
                 self.selected_file = SelectedFile::Certificate;
             }

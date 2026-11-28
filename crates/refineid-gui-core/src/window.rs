@@ -160,9 +160,6 @@ pub fn pin2_entry_complete(state: &UiState, pin2: &str) -> bool {
 /// ASCII Unit Separator dividing reader name and token identifier in a card key.
 const CARD_KEY_SEPARATOR: char = '\u{1f}';
 
-/// Stable identity key for the currently selected local card (`reader` +
-/// token serial or ATR fallback), used to bind modal PIN prompts and track
-/// per-card PIN Codes window auto-open state across direct card swaps.
 /// Stable key for the currently selected local card (`reader` + published
 /// `EF.TokenInfo` serial).
 ///
@@ -455,7 +452,7 @@ impl WindowContent {
         }
         if state.selected_card_is_local
             && state.pin2_requires_change_before_signing
-            && Recovery::derive(state).is_none()
+            && !pin_below_floor(PinSlot::Pin2, state.pin2_status, active_scheme(state))
         {
             return Self::Pin2ChangeRequired;
         }
@@ -675,32 +672,6 @@ impl Recovery {
                 }
             }
             None if state.pin2_requires_change_before_signing => Some(PinTask::ChangePin2),
-            None => Some(PinTask::ChangePin1),
-        }
-    }
-
-    /// The tasks the window offers: the resets while a PIN needs one,
-    /// none while only other software can help.
-    #[must_use]
-    pub fn tasks(recovery: Option<Self>) -> &'static [PinTask] {
-        match recovery {
-            Some(Self::ResetPin1 | Self::ResetPin2) => &[PinTask::ResetPin1, PinTask::ResetPin2],
-            Some(Self::UseOtherSoftware) => &[],
-            None => &PinTask::ALL,
-        }
-    }
-
-    /// The task the window opens on: the required reset when critical,
-    /// `None` when only other software can help (`UseOtherSoftware`),
-    /// `ChangePin2` when EstEID 2025 initial PIN 2 must be changed before
-    /// signing, otherwise `ChangePin1`.
-    #[must_use]
-    pub fn initial_task(recovery: Option<Self>, pin2_requires_change: bool) -> Option<PinTask> {
-        match recovery {
-            Some(Self::ResetPin2) => Some(PinTask::ResetPin2),
-            Some(Self::ResetPin1) => Some(PinTask::ResetPin1),
-            Some(Self::UseOtherSoftware) => None,
-            None if pin2_requires_change => Some(PinTask::ChangePin2),
             None => Some(PinTask::ChangePin1),
         }
     }
@@ -1096,7 +1067,7 @@ mod tests {
         state.puk_status = Some(PukStatus::Remaining(retries(5)));
         assert!(attempts_below_full(&state).is_empty());
         assert_eq!(Recovery::derive(&state), None);
-        assert_eq!(Recovery::tasks(None), &PinTask::ALL);
+        assert_eq!(Recovery::tasks_for(&state), &PinTask::ALL);
 
         state.pin2_status = Some(PinStatus::Remaining(retries(4)));
         assert_eq!(
@@ -1138,13 +1109,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            Recovery::tasks(recovery),
+            Recovery::tasks_for(&state),
             &[PinTask::ResetPin1, PinTask::ResetPin2]
         );
-        assert_eq!(
-            Recovery::initial_task(recovery, false),
-            Some(PinTask::ResetPin1)
-        );
+        assert_eq!(Recovery::initial_task_for(&state), Some(PinTask::ResetPin1));
         assert_eq!(
             attempts_below_full(&state),
             vec![AttemptsEntry {
@@ -1157,11 +1125,8 @@ mod tests {
         assert_eq!(attempts_below_full(&state)[0].text, "Basic PIN 1 blocked");
         state.puk_status = Some(PukStatus::Remaining(retries(1)));
         assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
-        assert!(Recovery::tasks(Recovery::derive(&state)).is_empty());
-        assert_eq!(
-            Recovery::initial_task(Recovery::derive(&state), false),
-            None
-        );
+        assert!(Recovery::tasks_for(&state).is_empty());
+        assert_eq!(Recovery::initial_task_for(&state), None);
     }
 
     /// A PIN at no tries left or blocked reads as blocked or never set:
@@ -1176,13 +1141,10 @@ mod tests {
             let recovery = Recovery::derive(&state);
             assert_eq!(recovery, Some(Recovery::ResetPin2));
             assert_eq!(
-                Recovery::tasks(recovery),
+                Recovery::tasks_for(&state),
                 &[PinTask::ResetPin1, PinTask::ResetPin2]
             );
-            assert_eq!(
-                Recovery::initial_task(recovery, false),
-                Some(PinTask::ResetPin2)
-            );
+            assert_eq!(Recovery::initial_task_for(&state), Some(PinTask::ResetPin2));
             assert!(PinTask::ResetPin2.available(&state));
             assert_eq!(
                 attempts_below_full(&state),
@@ -1206,10 +1168,7 @@ mod tests {
             state.puk_status = Some(status);
             let recovery = Recovery::derive(&state);
             assert_eq!(recovery, Some(Recovery::ResetPin2));
-            assert_eq!(
-                Recovery::initial_task(recovery, false),
-                Some(PinTask::ResetPin2)
-            );
+            assert_eq!(Recovery::initial_task_for(&state), Some(PinTask::ResetPin2));
             assert!(PinTask::ResetPin2.available(&state));
             assert!(attempts_below_full(&state).contains(&AttemptsEntry {
                 text: "PUK blocked".to_owned(),
@@ -1218,20 +1177,20 @@ mod tests {
 
             state.pin2_status = Some(PinStatus::Remaining(retries(5)));
             assert_eq!(Recovery::derive(&state), None);
-            assert_eq!(Recovery::tasks(None), &PinTask::ALL);
+            assert_eq!(Recovery::tasks_for(&state), &PinTask::ALL);
             assert!(PinTask::ResetPin1.available(&state));
         }
     }
 
-    /// The PUK's last try is refused whatever the PINs read, and
-    /// the window offers no task.
+    /// The PUK's last try is refused whatever the PINs read, and when no
+    /// PIN can be changed the window offers no task.
     #[test]
     fn a_puk_on_its_last_try_offers_no_task() {
         let mut state = local_card_state();
         state.pin2_status = Some(PinStatus::Locked);
         state.puk_status = Some(PukStatus::Remaining(retries(1)));
         assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
-        assert!(Recovery::tasks(Recovery::derive(&state)).is_empty());
+        assert!(Recovery::tasks_for(&state).is_empty());
         assert!(!PinTask::ResetPin2.available(&state));
     }
 
@@ -1347,7 +1306,7 @@ mod tests {
         );
         assert!(opens_pin_codes_automatically(&state));
         assert_eq!(
-            Recovery::initial_task(None, state.pin2_requires_change_before_signing),
+            Recovery::initial_task_for(&state),
             Some(PinTask::ChangePin2)
         );
 
@@ -1362,11 +1321,12 @@ mod tests {
             }]
         );
 
-        // One try left with unchanged DF 2F == 00 still prioritizes critical
+        // One try left with unchanged DF 2F == 00 prioritizes critical
         // recovery over the "Change PIN 2" notice, because Change PIN 2 is
         // floor-refused and only Reset PIN 2 (or other software when PUK is
         // also on its last try) applies.
         state.pin2_status = Some(PinStatus::Remaining(retries(1)));
+        state.pin2_change_available = false;
         state.signature_supported = true;
         state.card_serial = Some(refineid_lib_core::identity::TokenSerial::new(
             "454532303235".to_owned(),
@@ -1376,36 +1336,32 @@ mod tests {
         assert_eq!(Recovery::derive(&state), Some(Recovery::ResetPin2));
         assert_eq!(WindowContent::derive(&state), WindowContent::Documents);
         assert_eq!(pin_codes_button_tone(&state), PinCodesButtonTone::Critical);
-        assert_eq!(
-            Recovery::initial_task(
-                Recovery::derive(&state),
-                state.pin2_requires_change_before_signing
-            ),
-            Some(PinTask::ResetPin2)
-        );
+        assert_eq!(Recovery::initial_task_for(&state), Some(PinTask::ResetPin2));
 
-        // With PUK also on its last try and DF 2F == 00, only other software
-        // applies; neither "Change PIN 2" nor any PIN task is offered.
+        // With PUK also on its last try and PIN 2 at 1 try (and PIN 1 unable
+        // to change), only other software applies; neither "Change PIN 2" nor
+        // any PIN task is offered.
+        state.pin1_change_available = false;
         state.puk_status = Some(PukStatus::Remaining(retries(1)));
         assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
         assert_eq!(WindowContent::derive(&state), WindowContent::Documents);
-        assert_eq!(
-            Recovery::initial_task(
-                Recovery::derive(&state),
-                state.pin2_requires_change_before_signing
-            ),
-            None
-        );
+        assert_eq!(Recovery::initial_task_for(&state), None);
 
         // With PUK on its last try while EstEID PIN 2 is still healthy at 3
         // tries and unchanged (DF 2F == 00), PUK resets stay hidden and the
-        // red PUK warning stands, while Change PIN 2 remains available so the
-        // holder can still remediate initial PIN 2 without touching the PUK.
+        // red PUK warning stands, while the main window still explains why
+        // signing is blocked (`Pin2ChangeRequired`) and Change PIN 2 remains
+        // available so the holder can still remediate initial PIN 2 without
+        // touching the PUK.
         state.pin2_status = Some(PinStatus::Remaining(retries(limit)));
         state.pin2_change_available = true;
         state.pin1_change_available = true;
         state.puk_status = Some(PukStatus::Remaining(retries(1)));
         assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
+        assert_eq!(
+            WindowContent::derive(&state),
+            WindowContent::Pin2ChangeRequired
+        );
         assert_eq!(
             Recovery::tasks_for(&state),
             &[PinTask::ChangePin1, PinTask::ChangePin2]

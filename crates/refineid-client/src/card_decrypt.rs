@@ -198,9 +198,10 @@ fn auth_to_decrypt<E: fmt::Display>(e: AuthError<E>) -> DecryptAuthError {
         AuthError::PinPolicy(r) => DecryptAuthError::PinPolicy(r),
         AuthError::RetryFloor(refusal) => DecryptAuthError::RetryFloor(refusal),
         AuthError::Pin2ChangeRequired => {
-            debug_assert!(
-                false,
-                "Pin2ChangeRequired is only produced by PIN 2 VERIFY, never auth decrypt"
+            refineid_dev_errors::report!(
+                Cli,
+                "unexpected Pin2ChangeRequired during auth decrypt",
+                "pin2_change_required"
             );
             DecryptAuthError::Transport(
                 "internal: unexpected PIN 2 verification precondition during authentication decrypt"

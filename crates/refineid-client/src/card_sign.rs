@@ -833,7 +833,13 @@ fn sign_chain<T: CardTransport>(
         Some(key_ref) => key_ref,
         None => slot.key_ref(scheme)?,
     };
-    if slot == SignSlot::Qualified
+    if let Some(aid) = discovered_aid.as_ref()
+        && aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID
+    {
+        transport
+            .select_core_application(aid)
+            .map_err(|e| SignErrorKind::Transport(format!("select discovered application: {e}")))?;
+    } else if slot == SignSlot::Qualified
         && scheme == PinReferenceScheme::Organizational
         && !transport
             .select_esign_directory()

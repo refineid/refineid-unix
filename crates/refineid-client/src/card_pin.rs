@@ -328,9 +328,10 @@ fn auth_to_card_pin(e: AuthError<impl fmt::Display>) -> CardPinError {
         AuthError::PinPolicy(r) => CardPinError::PinPolicy(r),
         AuthError::RetryFloor(refusal) => CardPinError::RetryFloor(refusal),
         AuthError::Pin2ChangeRequired => {
-            debug_assert!(
-                false,
-                "Pin2ChangeRequired is only produced by PIN 2 VERIFY, never PIN management"
+            refineid_dev_errors::report!(
+                Cli,
+                "unexpected Pin2ChangeRequired during PIN management",
+                "pin2_change_required"
             );
             CardPinError::Transport(
                 "internal: unexpected PIN 2 verification precondition during PIN management"
@@ -399,6 +400,10 @@ pub struct CardSession {
     /// `numbering` at session open; every entry of the flow is
     /// prompted for and checked against them.
     pub lengths: CardPinLengths,
+    /// Discovered non-standard qualified-signature application AID on
+    /// Estonian eID cards (when distinct from `PKCS15_AID`). Selected
+    /// before PIN 2 probes and management commands after `re_verify_session`.
+    pub qualified_aid: Option<refineid_lib_core::apdu::primitives::Aid>,
 }
 
 impl CardSession {
@@ -486,6 +491,12 @@ impl PinManagementCardContext {
     pub const fn lengths(&self) -> &CardPinLengths {
         &self.session.lengths
     }
+    /// Optional non-standard qualified-signature application AID discovered
+    /// on an Estonian eID card.
+    #[must_use]
+    pub const fn qualified_aid(&self) -> Option<&refineid_lib_core::apdu::primitives::Aid> {
+        self.session.qualified_aid.as_ref()
+    }
 }
 
 /// Open the card session against the picked reader.
@@ -563,6 +574,22 @@ pub fn establish_card_session(
         .map(refineid_lib_core::identity::render_token_serial)
         .ok_or(CardPinError::TokenSerialUnavailable)?;
 
+    let qualified_aid = if numbering == PinReferenceScheme::Estonian {
+        let aid = transport
+            .discover_qualified_signature_certificate(false)
+            .ok()
+            .map(|(_, profile)| profile.application_aid().clone())
+            .filter(|aid| aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID);
+        if aid.is_some() {
+            transport
+                .select_pkcs15_application()
+                .map_err(|e| CardPinError::Pkcs15Select(format!("{e}")))?;
+        }
+        aid
+    } else {
+        None
+    };
+
     let validity_start = transport
         .read_authentication_certificate()
         .ok()
@@ -582,7 +609,26 @@ pub fn establish_card_session(
         validity_start,
         activation_scheme,
         lengths,
+        qualified_aid,
     })
+}
+
+/// Select the discovered qualified-signature application AID on Estonian eID
+/// cards whose PIN 2 lives outside the standard `PKCS15_AID`.
+fn select_pin2_application_if_needed<T: refineid_lib_core::transport::CardTransport>(
+    transport: &mut T,
+    ctx: &PinManagementCardContext,
+    slot: PinSlot,
+) -> Result<(), CardPinError> {
+    if ctx.numbering() == PinReferenceScheme::Estonian
+        && slot == PinSlot::Pin2
+        && let Some(aid) = ctx.qualified_aid()
+    {
+        transport
+            .select_core_application(aid)
+            .map_err(|e| CardPinError::Pkcs15Select(format!("select qualified app: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Gate for a change that presents the current PIN: a PIN that reads
@@ -676,6 +722,7 @@ pub(crate) fn probe_change_gate_for_cli(
         .select_pkcs15_application()
         .map_err(|error| CardPinError::Pkcs15Select(format!("{error}")))?;
     re_verify_session(&mut transport, ctx.bound_serial())?;
+    select_pin2_application_if_needed(&mut transport, ctx, slot.as_pin_slot())?;
     let probe = probe_slot(&mut transport, ctx.numbering(), slot.as_pin_slot());
     change_gate(
         slot,
@@ -704,6 +751,7 @@ pub(crate) fn probe_unblock_gate_for_cli(
         .select_pkcs15_application()
         .map_err(|error| CardPinError::Pkcs15Select(format!("{error}")))?;
     re_verify_session(&mut transport, ctx.bound_serial())?;
+    select_pin2_application_if_needed(&mut transport, ctx, slot.as_pin_slot())?;
     unblock_gate(
         transport.puk_status_with_scheme(ctx.numbering()).ok(),
         ctx.numbering(),
@@ -749,6 +797,7 @@ pub(crate) fn change_pin_first_for_cli(
     // Counter-safe probes: the PIN's readiness and its counter.
     let slot = options.slot.as_pin_slot();
     let numbering = ctx.numbering();
+    select_pin2_application_if_needed(&mut transport, &ctx, slot)?;
     let probe = probe_slot(&mut transport, numbering, slot);
     change_gate(
         options.slot,
@@ -758,6 +807,7 @@ pub(crate) fn change_pin_first_for_cli(
     )?;
 
     re_verify_session(&mut transport, ctx.bound_serial())?;
+    select_pin2_application_if_needed(&mut transport, &ctx, slot)?;
 
     let outcome = transport
         .change_pin(
@@ -823,9 +873,11 @@ pub fn unblock_pin_first(
 
     let slot = options.slot.as_pin_slot();
     let numbering = ctx.numbering();
+    select_pin2_application_if_needed(&mut transport, &ctx, slot)?;
     unblock_gate(transport.puk_status_with_scheme(numbering).ok(), numbering)?;
 
     re_verify_session(&mut transport, ctx.bound_serial())?;
+    select_pin2_application_if_needed(&mut transport, &ctx, slot)?;
 
     // Bridge typed Puk to the auth primitive's PinBytes. The
     // transient PinBytes zeroizes on drop, same as every other
@@ -2612,5 +2664,73 @@ mod activate_tests {
             "display format",
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn estonian_pin2_management_selects_discovered_qualified_aid_when_distinct() -> TestResult {
+        use super::{CardPinLengths, CardSession, PinSlot, select_pin2_application_if_needed};
+        use refineid_lib_core::apdu::primitives::Aid;
+        use refineid_lib_core::atr::{Atr, AtrError, MINIMAL_DIRECT_ATR};
+        use refineid_lib_core::backend::ReaderId;
+        use refineid_lib_core::identity::{CredentialIdentity, TokenSerial};
+        use refineid_lib_core::transport::{
+            CardTransport, CommandApdu, ResponseApdu, TransportOutcome,
+        };
+
+        /// Distinct synthetic Estonian qualified application AID (8 bytes).
+        const CUSTOM_ESTONIAN_AID: &[u8] = &[0xD2, 0x33, 0x00, 0x00, 0x00, 0x45, 0x45, 0x32];
+        const SW_OK_HI: u8 = 0x90;
+        const SW_OK_LO: u8 = 0x00;
+
+        #[derive(Default)]
+        struct RecordingTransport {
+            sent: Vec<Vec<u8>>,
+        }
+
+        impl CardTransport for RecordingTransport {
+            type Error = &'static str;
+
+            fn transmit_outcome(
+                &mut self,
+                apdu: &CommandApdu,
+            ) -> Result<TransportOutcome, Self::Error> {
+                self.sent.push(apdu.as_bytes().to_vec());
+                Ok(TransportOutcome::Response(ResponseApdu {
+                    body: Vec::new(),
+                    sw1: SW_OK_HI,
+                    sw2: SW_OK_LO,
+                }))
+            }
+
+            fn atr(&self) -> Result<Atr, AtrError> {
+                Atr::new(MINIMAL_DIRECT_ATR)
+            }
+        }
+
+        let aid = Aid::from_slice(CUSTOM_ESTONIAN_AID).map_err(|_| "valid synthetic AID")?;
+        let ctx = CardSession {
+            reader_id: ReaderId::new("Synthetic Card Reader".to_owned()),
+            identity: CredentialIdentity::new(),
+            bound_serial: TokenSerial::new("454532303235".to_owned()),
+            model: None,
+            numbering: PinReferenceScheme::Estonian,
+            validity_start: None,
+            activation_scheme: None,
+            lengths: CardPinLengths::not_listed(PinReferenceScheme::Estonian),
+            qualified_aid: Some(aid),
+        }
+        .into_pin_management_context();
+
+        let mut transport = RecordingTransport::default();
+        select_pin2_application_if_needed(&mut transport, &ctx, PinSlot::Pin1)
+            .map_err(|_| "PIN 1 should not select qualified AID")?;
+        check_true(transport.sent.is_empty(), "PIN 1 sends no extra SELECT AID")?;
+
+        select_pin2_application_if_needed(&mut transport, &ctx, PinSlot::Pin2)
+            .map_err(|_| "PIN 2 should select discovered qualified AID")?;
+        check_true(
+            transport.sent.len() == 1 && transport.sent[0].ends_with(CUSTOM_ESTONIAN_AID),
+            "PIN 2 selects the discovered non-standard qualified AID",
+        )
     }
 }

@@ -333,6 +333,9 @@ struct ResolvedPurposeCredential {
 /// Resolve the certificate leaf, signing key reference, and optional
 /// application AID for `purpose` under `scheme`, ensuring `certificate_chain`
 /// and `sign` always agree on the exact same credential.
+///
+/// `ScsBackend` only opens plain contact PC/SC sessions (never a PACE
+/// contactless secure channel), so `secure_channel = false` is safe here.
 fn resolve_purpose_credential<T: CardTransport>(
     transport: &mut T,
     purpose: SignPurpose,
@@ -509,7 +512,15 @@ where
             key_ref,
             discovered_aid,
         } = resolve_purpose_credential(&mut transport, request.purpose, scheme)?;
-        if request.purpose == SignPurpose::Qualified
+        if let Some(aid) = discovered_aid.as_ref()
+            && aid.as_bytes() != refineid_lib_core::pkcs15::PKCS15_AID
+        {
+            if transport.select_core_application(aid).is_err() {
+                return Err(BackendFailure::SigningUnavailable(
+                    "select application".to_owned(),
+                ));
+            }
+        } else if request.purpose == SignPurpose::Qualified
             && scheme == PinReferenceScheme::Organizational
             && !transport
                 .select_esign_directory()

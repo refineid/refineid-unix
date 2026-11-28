@@ -733,6 +733,13 @@ impl RefineIdController {
                 });
                 return;
             };
+            if card.source == CardSource::Local
+                && card.report.token_info.serial_number_hex.is_none()
+                && expected_serial.is_none()
+            {
+                self.update_state(|s| s.status_message = "Missing card serial number.".into());
+                return;
+            }
             if !matches_expected_local_serial(card, expected_serial.as_ref()) {
                 self.update_state(|s| s.status_message = CARD_CHANGED_MESSAGE.into());
                 return;
@@ -832,6 +839,13 @@ impl RefineIdController {
                 });
                 return;
             };
+            if card.source == CardSource::Local
+                && card.report.token_info.serial_number_hex.is_none()
+                && expected_serial.is_none()
+            {
+                self.update_state(|s| s.status_message = "Missing card serial number.".into());
+                return;
+            }
             if !matches_expected_local_serial(card, expected_serial.as_ref()) {
                 self.update_state(|s| s.status_message = CARD_CHANGED_MESSAGE.into());
                 return;
@@ -907,6 +921,13 @@ impl RefineIdController {
                 });
                 return;
             };
+            if card.source == CardSource::Local
+                && card.report.token_info.serial_number_hex.is_none()
+                && expected_serial.is_none()
+            {
+                self.update_state(|s| s.status_message = "Missing card serial number.".into());
+                return;
+            }
             if !matches_expected_local_serial(card, expected_serial.as_ref()) {
                 self.update_state(|s| s.status_message = CARD_CHANGED_MESSAGE.into());
                 return;
@@ -1036,6 +1057,9 @@ impl RefineIdController {
     ) {
         let (source, reader, serial, documents, format, phone) = {
             let state = self.state();
+            if state.busy {
+                return;
+            }
             let Some(card) = state.selected_card.and_then(|idx| state.cards.get(idx)) else {
                 self.update_state(|s| {
                     s.status_message = if expected_serial.is_some() {
@@ -1052,9 +1076,6 @@ impl RefineIdController {
             }
             if expected_batch_revision.is_some_and(|rev| rev != state.batch_revision) {
                 self.update_state(|s| s.status_message = BATCH_CHANGED_MESSAGE.into());
-                return;
-            }
-            if state.busy {
                 return;
             }
             if state.pin2_requires_change_before_signing {
