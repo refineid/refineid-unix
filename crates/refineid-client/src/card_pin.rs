@@ -830,6 +830,14 @@ pub(crate) fn change_pin_first_for_cli(
         numbering,
     )?;
 
+    if numbering == PinReferenceScheme::Estonian
+        && slot == PinSlot::Pin2
+        && ctx.qualified_aid().is_some()
+    {
+        transport
+            .select_pkcs15_application()
+            .map_err(|e| CardPinError::Pkcs15Select(format!("{e}")))?;
+    }
     re_verify_session(&mut transport, ctx.bound_serial())?;
     select_pin2_application_if_needed(&mut transport, &ctx, slot)?;
 

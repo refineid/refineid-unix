@@ -674,7 +674,15 @@ impl Recovery {
             None if state.pin2_requires_change_before_signing && state.pin2_change_available => {
                 Some(PinTask::ChangePin2)
             }
-            None => Some(PinTask::ChangePin1),
+            None => {
+                if state.pin1_change_available {
+                    Some(PinTask::ChangePin1)
+                } else if state.pin2_change_available {
+                    Some(PinTask::ChangePin2)
+                } else {
+                    None
+                }
+            }
         }
     }
 }
@@ -1444,10 +1452,13 @@ mod tests {
 
         let mut unchangeable_pin2 = local_card_state();
         unchangeable_pin2.pin2_requires_change_before_signing = true;
+        unchangeable_pin2.pin1_change_available = true;
         unchangeable_pin2.pin2_change_available = false;
         assert_eq!(
             Recovery::initial_task_for(&unchangeable_pin2),
             Some(PinTask::ChangePin1)
         );
+        unchangeable_pin2.pin1_change_available = false;
+        assert_eq!(Recovery::initial_task_for(&unchangeable_pin2), None);
     }
 }

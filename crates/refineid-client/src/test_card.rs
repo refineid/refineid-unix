@@ -234,6 +234,8 @@ fn ber_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     } else if let Ok(len) = u16::try_from(value.len()) {
         out.push(DER_LONG_LEN_2);
         out.extend_from_slice(&len.to_be_bytes());
+    } else {
+        unreachable!("synthetic DER fixture payload exceeds u16::MAX");
     }
     out.extend_from_slice(value);
     out
