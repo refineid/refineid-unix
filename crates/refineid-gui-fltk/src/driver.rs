@@ -68,7 +68,7 @@ const CONTENT_WIDTH: i32 = WINDOW_WIDTH - 2 * MARGIN;
 /// Height of the top status row and PIN Codes button box (`45` on macOS).
 const STATUS_ROW_HEIGHT: i32 = 45;
 /// Maximum expanded height of the top status row for multi-line outcomes/errors.
-const STATUS_ROW_MAX_HEIGHT: i32 = 140;
+const STATUS_ROW_MAX_HEIGHT: i32 = 220;
 /// Line height step when expanding the status box for multi-line messages.
 const STATUS_LINE_HEIGHT: i32 = 20;
 /// Approximate character capacity per wrapped line in the status box with `OK`.
@@ -295,10 +295,10 @@ fn limit_digits(input: &mut SecretInput, limit: usize) {
 }
 
 /// Computes the height of the top status row so single-line identity status
-/// stays at `STATUS_ROW_HEIGHT` while multi-line batch results or errors grow
-/// up to `STATUS_ROW_MAX_HEIGHT` without clipping.
-fn status_row_height_for(message: &str, multi_line_enabled: bool) -> i32 {
-    if !multi_line_enabled || message.is_empty() {
+/// stays at `STATUS_ROW_HEIGHT` while wrapped identity lines, batch outcomes,
+/// or errors grow up to `STATUS_ROW_MAX_HEIGHT` without clipping.
+fn status_row_height_for(message: &str) -> i32 {
+    if message.is_empty() {
         return STATUS_ROW_HEIGHT;
     }
     let wrapped_lines: usize = message
@@ -1491,16 +1491,26 @@ impl UiDriver for FltkDriver {
             &mut widgets.pin2_prompt.input,
             window::signing_pin_max_length(state),
         );
-        let prompt_target_changed = widgets.pin2_prompt.window.shown()
+        let prompt_was_shown = widgets.pin2_prompt.window.shown();
+        let prompt_target_changed = prompt_was_shown
             && (window::local_card_identity_key(state) != *widgets.pin2_prompt.target_key.borrow()
                 || widgets
                     .pin2_prompt
                     .target_batch_revision
                     .get()
                     .is_some_and(|rev| rev != state.batch_revision));
-        if !window::can_sign(state) || prompt_target_changed {
+        if prompt_target_changed {
+            let expected_serial = widgets.pin2_prompt.target_serial.borrow().clone();
+            let expected_batch_revision = widgets.pin2_prompt.target_batch_revision.get();
             close_pin2_prompt(&mut widgets.pin2_prompt);
-        } else if widgets.pin2_prompt.window.shown() {
+            controller.handle_intent(UserIntent::SignDocuments {
+                pin2: None,
+                expected_serial,
+                expected_batch_revision,
+            });
+        } else if !window::can_sign(state) {
+            close_pin2_prompt(&mut widgets.pin2_prompt);
+        } else if prompt_was_shown {
             let typed = Zeroizing::new(widgets.pin2_prompt.input.value());
             set_active(
                 &mut widgets.pin2_prompt.sign_button,
@@ -1543,10 +1553,9 @@ impl UiDriver for FltkDriver {
         } else {
             identity_text.as_str()
         };
-        widgets.column.fixed(
-            &widgets.status_row,
-            status_row_height_for(displayed_status, has_error || has_result),
-        );
+        widgets
+            .column
+            .fixed(&widgets.status_row, status_row_height_for(displayed_status));
 
         widgets.remote_switch.set_value(state.remote_use);
         widgets.remote_switch.set_tooltip(&format!(
@@ -1637,7 +1646,8 @@ impl UiDriver for FltkDriver {
         );
         if content == WindowContent::Activation {
             let current_key = window::local_card_identity_key(state);
-            if memory.activation_card_key != current_key {
+            let activation_card_changed = memory.activation_card_key != current_key;
+            if activation_card_changed {
                 memory.activation_card_key = current_key;
                 for input in &mut widgets.activation.inputs {
                     input.set_value("");
@@ -1655,11 +1665,14 @@ impl UiDriver for FltkDriver {
             {
                 limit_digits(input, limit);
             }
+            if entered || activation_card_changed {
+                let _ = widgets.activation.inputs[0].take_focus();
+            }
         } else {
             memory.activation_card_key = None;
-        }
-        if entered && content == WindowContent::Activation {
-            let _ = widgets.activation.inputs[0].take_focus();
+            for input in &mut widgets.activation.inputs {
+                input.set_value("");
+            }
         }
 
         // The documents.
@@ -1720,14 +1733,18 @@ impl UiDriver for FltkDriver {
                 });
                 set_shown(frame, !text.is_empty());
             }
-            let tasks = Recovery::tasks(recovery);
+            let tasks = Recovery::tasks_for(state);
             for (task, button) in &mut pin.task_buttons {
                 set_shown(button, tasks.contains(task));
             }
             set_shown(&mut pin.tasks, !tasks.is_empty());
             set_shown(&mut pin.form, !tasks.is_empty());
-            let preferred =
-                Recovery::initial_task(recovery, state.pin2_requires_change_before_signing);
+            if tasks.is_empty() {
+                for input in &mut pin.inputs {
+                    input.set_value("");
+                }
+            }
+            let preferred = Recovery::initial_task_for(state);
             let auto_opening = window::opens_pin_codes_automatically(state)
                 && current_key.is_some()
                 && memory.opened_for_card_key != current_key;
@@ -1753,7 +1770,7 @@ impl UiDriver for FltkDriver {
                 let width = i32::try_from(entry.text.len()).unwrap_or(0) * 8;
                 let mut text = Frame::new(0, 0, width, LINE, None);
                 text.set_label(&entry.text);
-                text.set_label_color(if entry.below_floor { ERROR } else { WARNING });
+                text.set_label_color(if entry.below_floor { ERROR } else { SECONDARY });
             }
             pin.attempts_text.end();
             Group::set_current(None::<&Group>);

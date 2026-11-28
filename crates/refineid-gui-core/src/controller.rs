@@ -973,8 +973,9 @@ impl RefineIdController {
         self.refresh_cards();
     }
 
-    /// Adds `paths` to the queue; the signing method becomes the one
-    /// every queued document can take.
+    /// Adds `paths` to the queue; when the queue changes, the signing method
+    /// becomes the one every queued document can take. No-op duplicate
+    /// additions preserve the current format and `batch_revision`.
     fn add_documents(&self, paths: Vec<PathBuf>) {
         self.update_state(|state| {
             let mut changed = false;
@@ -984,11 +985,11 @@ impl RefineIdController {
                     changed = true;
                 }
             }
-            let next_format = SignFormat::shared(&state.pdf_documents);
-            if changed || state.sign_format != next_format {
-                state.sign_format = next_format;
-                state.batch_revision = state.batch_revision.wrapping_add(1);
+            if !changed {
+                return;
             }
+            state.sign_format = SignFormat::shared(&state.pdf_documents);
+            state.batch_revision = state.batch_revision.wrapping_add(1);
         });
     }
 
@@ -996,11 +997,11 @@ impl RefineIdController {
         self.update_state(|state| {
             let before = state.pdf_documents.len();
             state.pdf_documents.retain(|document| document != path);
-            let next_format = SignFormat::shared(&state.pdf_documents);
-            if state.pdf_documents.len() != before || state.sign_format != next_format {
-                state.sign_format = next_format;
-                state.batch_revision = state.batch_revision.wrapping_add(1);
+            if state.pdf_documents.len() == before {
+                return;
             }
+            state.sign_format = SignFormat::shared(&state.pdf_documents);
+            state.batch_revision = state.batch_revision.wrapping_add(1);
         });
     }
 
@@ -1197,13 +1198,16 @@ impl RefineIdController {
                 }
             }
             if !signed.is_empty() {
+                let before = s.pdf_documents.len();
                 s.pdf_documents.retain(|document| {
                     !results
                         .iter()
                         .any(|(batch, result)| result.is_ok() && batch.contains(document))
                 });
-                s.sign_format = SignFormat::shared(&s.pdf_documents);
-                s.batch_revision = s.batch_revision.wrapping_add(1);
+                if s.pdf_documents.len() != before {
+                    s.sign_format = SignFormat::shared(&s.pdf_documents);
+                    s.batch_revision = s.batch_revision.wrapping_add(1);
+                }
             }
             s.sign_result = (!signed.is_empty()).then(|| signed.join("\n"));
             s.status_message = failed.join("\n");
@@ -1359,17 +1363,22 @@ fn matches_expected_local_serial(
     card: &ManagedCard,
     expected_serial: Option<&TokenSerial>,
 ) -> bool {
-    let Some(expected) = expected_serial else {
-        return true;
-    };
-    let current_serial = card
-        .report
-        .token_info
-        .serial_number_hex
-        .as_ref()
-        .map(|serial| render_token_serial(serial.clone()));
-    let expected_rendered = render_token_serial(expected.clone());
-    card.source == CardSource::Local && current_serial.as_ref() == Some(&expected_rendered)
+    match card.source {
+        CardSource::Phone => expected_serial.is_none(),
+        CardSource::Local => {
+            let Some(expected) = expected_serial else {
+                return false;
+            };
+            let current_serial = card
+                .report
+                .token_info
+                .serial_number_hex
+                .as_ref()
+                .map(|serial| render_token_serial(serial.clone()));
+            let expected_rendered = render_token_serial(expected.clone());
+            current_serial.as_ref() == Some(&expected_rendered)
+        }
+    }
 }
 
 /// The status line after a typed code paired with no phone. It names no
@@ -2299,5 +2308,74 @@ mod tests {
         let after_second_ack = controller.state();
         assert!(after_second_ack.status_message.is_empty());
         assert!(after_second_ack.sign_result.is_none());
+    }
+
+    #[test]
+    fn missing_expected_serial_is_refused_for_local_credential_intents() {
+        let controller = RefineIdController::new(|_| {});
+        let card = local_test_card(
+            "Reader A",
+            "454532303235",
+            refineid_lib_core::auth::PinReferenceScheme::Citizen,
+            Some(true),
+        );
+        controller.replace_cards(vec![card]);
+        controller.handle_intent(UserIntent::AddDocuments(vec![PathBuf::from(
+            "/documents/report.pdf",
+        )]));
+
+        let pin = PinBytes::new(b"123456".to_vec()).expect("valid PIN");
+        let new_pin = PinBytes::new(b"654321".to_vec()).expect("valid new PIN");
+        let puk = PinBytes::new(b"27194638".to_vec()).expect("valid PUK");
+
+        controller.handle_intent(UserIntent::SignDocuments {
+            pin2: Some(pin.clone()),
+            expected_serial: None,
+            expected_batch_revision: Some(controller.state().batch_revision),
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        controller.handle_intent(UserIntent::ChangePin {
+            slot: PinManageSlot::Pin1,
+            current_pin: pin,
+            new_pin: new_pin.clone(),
+            expected_serial: None,
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+
+        controller.handle_intent(UserIntent::AcknowledgeStatus);
+        controller.handle_intent(UserIntent::ReactivatePin {
+            slot: PinManageSlot::Pin2,
+            puk,
+            new_pin,
+            expected_serial: None,
+        });
+        assert!(!controller.state().busy);
+        assert_eq!(controller.state().status_message, CARD_CHANGED_MESSAGE);
+    }
+
+    #[test]
+    fn noop_queue_edits_preserve_explicit_asice_format_and_batch_revision() {
+        let controller = RefineIdController::new(|_| {});
+        let report = PathBuf::from("/documents/report.pdf");
+        controller.handle_intent(UserIntent::AddDocuments(vec![report.clone()]));
+        controller.handle_intent(UserIntent::SetSignFormat(SignFormat::AsicE));
+        let rev = controller.state().batch_revision;
+        assert_eq!(controller.state().sign_format, SignFormat::AsicE);
+
+        // Adding a duplicate PDF must not flip format back to PAdES or bump revision.
+        controller.handle_intent(UserIntent::AddDocuments(vec![report]));
+        assert_eq!(controller.state().sign_format, SignFormat::AsicE);
+        assert_eq!(controller.state().batch_revision, rev);
+
+        // Removing an absent path is also a complete no-op.
+        controller.handle_intent(UserIntent::RemoveDocument(PathBuf::from(
+            "/documents/not-in-queue.pdf",
+        )));
+        assert_eq!(controller.state().sign_format, SignFormat::AsicE);
+        assert_eq!(controller.state().batch_revision, rev);
     }
 }

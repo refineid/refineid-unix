@@ -163,6 +163,12 @@ const CARD_KEY_SEPARATOR: char = '\u{1f}';
 /// Stable identity key for the currently selected local card (`reader` +
 /// token serial or ATR fallback), used to bind modal PIN prompts and track
 /// per-card PIN Codes window auto-open state across direct card swaps.
+/// Stable key for the currently selected local card (`reader` + published
+/// `EF.TokenInfo` serial).
+///
+/// Returns `None` when the card is remote, absent, or has not published a
+/// concrete serial number so two same-model cards without serials can never
+/// share a cached identity key or bypass input clearing.
 #[must_use]
 pub fn local_card_identity_key(state: &UiState) -> Option<String> {
     if !state.selected_card_is_local {
@@ -171,13 +177,12 @@ pub fn local_card_identity_key(state: &UiState) -> Option<String> {
     let card = state
         .selected_card
         .and_then(|index| state.cards.get(index))?;
-    let token = card
-        .report
-        .token_info
-        .serial_number_hex
-        .as_ref()
-        .map_or(card.report.atr_hex.as_str(), |serial| serial.as_str());
-    Some(format!("{}{CARD_KEY_SEPARATOR}{token}", card.report.reader))
+    let serial = card.report.token_info.serial_number_hex.as_ref()?;
+    Some(format!(
+        "{}{CARD_KEY_SEPARATOR}{}",
+        card.report.reader,
+        serial.as_str()
+    ))
 }
 
 /// Whether the activation form is filled in: an activation PIN, and each
@@ -629,6 +634,48 @@ impl Recovery {
                 "Use other software to recover the card",
                 "RefineID does not use the last PUK attempt.",
             ],
+        }
+    }
+
+    /// The tasks the window offers for `state`: all four tasks normally,
+    /// PUK resets while a PIN needs one, or PIN-change tasks when only the
+    /// PUK is on its last try (`UseOtherSoftware`) while at least one PIN
+    /// can still be changed without touching the PUK (such as EstEID 2025
+    /// initial PIN 2).
+    #[must_use]
+    pub fn tasks_for(state: &UiState) -> &'static [PinTask] {
+        match Self::derive(state) {
+            Some(Self::ResetPin1 | Self::ResetPin2) => &[PinTask::ResetPin1, PinTask::ResetPin2],
+            Some(Self::UseOtherSoftware) => {
+                if state.pin1_change_available || state.pin2_change_available {
+                    &[PinTask::ChangePin1, PinTask::ChangePin2]
+                } else {
+                    &[]
+                }
+            }
+            None => &PinTask::ALL,
+        }
+    }
+
+    /// The task the window opens on for `state`.
+    #[must_use]
+    pub fn initial_task_for(state: &UiState) -> Option<PinTask> {
+        match Self::derive(state) {
+            Some(Self::ResetPin2) => Some(PinTask::ResetPin2),
+            Some(Self::ResetPin1) => Some(PinTask::ResetPin1),
+            Some(Self::UseOtherSoftware) => {
+                if state.pin2_requires_change_before_signing && state.pin2_change_available {
+                    Some(PinTask::ChangePin2)
+                } else if state.pin1_change_available {
+                    Some(PinTask::ChangePin1)
+                } else if state.pin2_change_available {
+                    Some(PinTask::ChangePin2)
+                } else {
+                    None
+                }
+            }
+            None if state.pin2_requires_change_before_signing => Some(PinTask::ChangePin2),
+            None => Some(PinTask::ChangePin1),
         }
     }
 
@@ -1350,14 +1397,46 @@ mod tests {
             None
         );
 
+        // With PUK on its last try while EstEID PIN 2 is still healthy at 3
+        // tries and unchanged (DF 2F == 00), PUK resets stay hidden and the
+        // red PUK warning stands, while Change PIN 2 remains available so the
+        // holder can still remediate initial PIN 2 without touching the PUK.
+        state.pin2_status = Some(PinStatus::Remaining(retries(limit)));
+        state.pin2_change_available = true;
+        state.pin1_change_available = true;
+        state.puk_status = Some(PukStatus::Remaining(retries(1)));
+        assert_eq!(Recovery::derive(&state), Some(Recovery::UseOtherSoftware));
+        assert_eq!(
+            Recovery::tasks_for(&state),
+            &[PinTask::ChangePin1, PinTask::ChangePin2]
+        );
+        assert_eq!(
+            Recovery::initial_task_for(&state),
+            Some(PinTask::ChangePin2)
+        );
+
+        // When neither PIN can be changed (e.g. PIN 2 is also on its last try
+        // and PIN 1 cannot be changed), no PIN task is offered under
+        // UseOtherSoftware.
+        state.pin1_change_available = false;
+        state.pin2_change_available = false;
+        assert!(Recovery::tasks_for(&state).is_empty());
+        assert_eq!(Recovery::initial_task_for(&state), None);
+
         // Local signing stays disabled if EF.TokenInfo gave no card serial
-        // (avoids enabling Sign when the modal cannot bind a card).
+        // (avoids enabling Sign when the modal cannot bind a card), and
+        // `local_card_identity_key` returns `None` rather than colliding on ATR.
         state.pin2_status = Some(PinStatus::Remaining(retries(limit)));
         state.puk_status = Some(PukStatus::Remaining(retries(limit)));
         state.pin2_requires_change_before_signing = false;
         assert!(can_sign(&state));
         state.card_serial = None;
         assert!(!can_sign(&state));
+        let mut serial_less = card(CardSource::Local);
+        serial_less.report.token_info.serial_number_hex = None;
+        state.cards = vec![serial_less];
+        state.selected_card = Some(0);
+        assert_eq!(local_card_identity_key(&state), None);
     }
 
     #[test]

@@ -322,19 +322,118 @@ impl<B> ScsBackend<B> {
     }
 }
 
-/// Read the slot's leaf from `transport`.
+/// Credential material resolved for one SCS signing purpose under the card's
+/// resolved [`PinReferenceScheme`].
+struct ResolvedPurposeCredential {
+    leaf: Vec<u8>,
+    key_ref: KeyRef,
+    discovered_aid: Option<refineid_lib_core::apdu::primitives::Aid>,
+}
+
+/// Resolve the certificate leaf, signing key reference, and optional
+/// application AID for `purpose` under `scheme`, ensuring `certificate_chain`
+/// and `sign` always agree on the exact same credential.
+fn resolve_purpose_credential<T: CardTransport>(
+    transport: &mut T,
+    purpose: SignPurpose,
+    scheme: PinReferenceScheme,
+) -> Result<ResolvedPurposeCredential, BackendFailure> {
+    match (purpose, scheme) {
+        (SignPurpose::Authentication, PinReferenceScheme::Estonian) => {
+            let (cert, profile) = transport
+                .discover_authentication_certificate(false)
+                .map_err(|_| {
+                    BackendFailure::SigningUnavailable(
+                        "authentication profile unavailable".to_owned(),
+                    )
+                })?;
+            Ok(ResolvedPurposeCredential {
+                leaf: cert.as_bytes().to_vec(),
+                key_ref: KeyRef::discovered_auth(profile.auth_key_reference()),
+                discovered_aid: Some(profile.application_aid().clone()),
+            })
+        }
+        (SignPurpose::Qualified, PinReferenceScheme::Estonian) => {
+            let (cert, profile) = transport
+                .discover_qualified_signature_certificate(false)
+                .map_err(|_| {
+                    BackendFailure::SigningUnavailable(
+                        "qualified signature profile unavailable".to_owned(),
+                    )
+                })?;
+            Ok(ResolvedPurposeCredential {
+                leaf: cert.as_bytes().to_vec(),
+                key_ref: KeyRef::discovered_qualified(profile.sign_key_reference()),
+                discovered_aid: Some(profile.application_aid().clone()),
+            })
+        }
+        (SignPurpose::Authentication, _) => {
+            let cert = match transport
+                .read_certificate(refineid_lib_core::pkcs15::CertSlot::Authentication)
+            {
+                Ok(cert) => cert,
+                Err(err) if refineid_lib_core::pkcs15::is_slot_absent_error(&err) => transport
+                    .read_certificate(refineid_lib_core::pkcs15::CertSlot::AuthenticationAlt)
+                    .map_err(|_| {
+                        BackendFailure::SigningUnavailable(
+                            "card certificate unavailable".to_owned(),
+                        )
+                    })?,
+                Err(_) => {
+                    return Err(BackendFailure::SigningUnavailable(
+                        "card certificate unavailable".to_owned(),
+                    ));
+                }
+            };
+            Ok(ResolvedPurposeCredential {
+                leaf: cert.as_bytes().to_vec(),
+                key_ref: KeyRef::Auth,
+                discovered_aid: None,
+            })
+        }
+        (SignPurpose::Qualified, _) => {
+            let key_ref = QualifiedSignScheme::try_from(scheme)
+                .map(KeyRef::Sign)
+                .map_err(|_| {
+                    BackendFailure::SigningUnavailable(
+                        "qualified signing is not supported for this card".to_owned(),
+                    )
+                })?;
+            let cert =
+                match transport.read_certificate(refineid_lib_core::pkcs15::CertSlot::Signature) {
+                    Ok(cert) => cert,
+                    Err(err) if refineid_lib_core::pkcs15::is_slot_absent_error(&err) => transport
+                        .read_certificate(refineid_lib_core::pkcs15::CertSlot::SignatureAlt)
+                        .map_err(|_| {
+                            BackendFailure::SigningUnavailable(
+                                "card certificate unavailable".to_owned(),
+                            )
+                        })?,
+                    Err(_) => {
+                        return Err(BackendFailure::SigningUnavailable(
+                            "card certificate unavailable".to_owned(),
+                        ));
+                    }
+                };
+            Ok(ResolvedPurposeCredential {
+                leaf: cert.as_bytes().to_vec(),
+                key_ref,
+                discovered_aid: None,
+            })
+        }
+    }
+}
+
+/// Read the slot's leaf from `transport` using the same scheme-aware resolver
+/// as [`ScsBackend::sign_inner`].
 fn read_card_leaf<T: CardTransport>(
     transport: &mut T,
     purpose: SignPurpose,
 ) -> Result<Vec<u8>, BackendFailure> {
-    match purpose {
-        SignPurpose::Authentication => transport.read_authentication_certificate(),
-        SignPurpose::Qualified => transport
-            .read_qualified_certificate_and_profile()
-            .map(|(cert, _profile)| cert),
-    }
-    .map(|cert| cert.as_bytes().to_vec())
-    .map_err(|_| BackendFailure::SigningUnavailable("card certificate unavailable".to_owned()))
+    let scheme = transport.resolve_pin_reference_scheme().map_err(|_| {
+        BackendFailure::SigningUnavailable("card certificate unavailable".to_owned())
+    })?;
+    resolve_purpose_credential(transport, purpose, scheme).map(|resolved| resolved.leaf)
 }
 
 impl<B> SigningBackend for ScsBackend<B>
@@ -396,53 +495,20 @@ where
         }
         // Bind the live card serial before certificate discovery and preflight
         // probes so a swap during discovery cannot cache card A's leaf under
-        // card B's serial.
-        let bound = live_token_serial(&mut transport)?;
+        // card B's serial. Refuse if the card publishes no serial to bind.
+        let Some(bound) = live_token_serial(&mut transport)? else {
+            return Err(BackendFailure::SigningUnavailable(
+                "card serial unavailable".to_owned(),
+            ));
+        };
         let scheme = transport
             .resolve_pin_reference_scheme()
             .map_err(|_| BackendFailure::SigningUnavailable("sign chain failed".to_owned()))?;
-        let (key_ref, discovered_aid, discovered_leaf) = match request.purpose {
-            SignPurpose::Authentication if scheme == PinReferenceScheme::Estonian => {
-                let (cert, profile) = transport
-                    .discover_authentication_certificate(false)
-                    .map_err(|_| {
-                        BackendFailure::SigningUnavailable(
-                            "authentication profile unavailable".to_owned(),
-                        )
-                    })?;
-                (
-                    KeyRef::discovered_auth(profile.auth_key_reference()),
-                    Some(profile.application_aid().clone()),
-                    Some(cert.as_bytes().to_vec()),
-                )
-            }
-            SignPurpose::Authentication => (KeyRef::Auth, None, None),
-            SignPurpose::Qualified if scheme == PinReferenceScheme::Estonian => {
-                let (cert, profile) = transport
-                    .discover_qualified_signature_certificate(false)
-                    .map_err(|_| {
-                        BackendFailure::SigningUnavailable(
-                            "qualified signature profile unavailable".to_owned(),
-                        )
-                    })?;
-                (
-                    KeyRef::discovered_qualified(profile.sign_key_reference()),
-                    Some(profile.application_aid().clone()),
-                    Some(cert.as_bytes().to_vec()),
-                )
-            }
-            SignPurpose::Qualified => (
-                QualifiedSignScheme::try_from(scheme)
-                    .map(KeyRef::Sign)
-                    .map_err(|_| {
-                        BackendFailure::SigningUnavailable(
-                            "qualified signing is not supported for this card".to_owned(),
-                        )
-                    })?,
-                None,
-                None,
-            ),
-        };
+        let ResolvedPurposeCredential {
+            leaf,
+            key_ref,
+            discovered_aid,
+        } = resolve_purpose_credential(&mut transport, request.purpose, scheme)?;
         if request.purpose == SignPurpose::Qualified
             && scheme == PinReferenceScheme::Organizational
             && !transport
@@ -493,19 +559,14 @@ where
                 }
             }
         }
-        // A signature always reads what it signs with from the card;
-        // the cache is refreshed only after confirming the bound card serial
-        // stayed intact across discovery and preflight.
-        let leaf = match discovered_leaf {
-            Some(leaf) => leaf,
-            None => read_card_leaf(&mut transport, request.purpose)?,
-        };
-        if live_token_serial(&mut transport)? != bound {
+        // Confirm the bound card serial stayed intact across discovery and
+        // preflight before caching the leaf and prompting the user.
+        if live_token_serial(&mut transport)?.as_ref() != Some(&bound) {
             return Err(BackendFailure::SigningUnavailable(
                 crate::card_sign::CARD_CHANGED_DURING_PROMPT.to_owned(),
             ));
         }
-        self.store_cached_leaf(bound.clone(), request.purpose, &leaf);
+        self.store_cached_leaf(Some(bound.clone()), request.purpose, &leaf);
         let prompt_digest = request.effective_digest();
         let pin = self.ask(
             slot,
@@ -513,7 +574,7 @@ where
             &prompt_digest,
             planned.name,
         )?;
-        if live_token_serial(&mut transport)? != bound {
+        if live_token_serial(&mut transport)?.as_ref() != Some(&bound) {
             return Err(BackendFailure::SigningUnavailable(
                 crate::card_sign::CARD_CHANGED_DURING_PROMPT.to_owned(),
             ));
@@ -1307,6 +1368,23 @@ mod tests {
             &card.credential_or_sign_apdu_count(),
             &0,
             "zero credential or signing APDUs sent",
+        )
+    }
+
+    #[test]
+    fn estonian_certificate_chain_matches_discovered_leaves_for_each_purpose() -> TestResult {
+        let (prompt, _calls) = answering_prompt();
+        let card = SyntheticCard::estonian(
+            refineid_lib_core::auth::PinReferenceScheme::Estonian.pin_retry_limit(),
+        )?;
+        let backend = ScsBackend::with_prompt(SyntheticBackend::one_reader(true, card), prompt);
+        let auth_chain = backend.certificate_chain(SignPurpose::Authentication);
+        let qual_chain = backend.certificate_chain(SignPurpose::Qualified);
+        check(&auth_chain.len(), &1, "one auth leaf returned")?;
+        check(&qual_chain.len(), &1, "one qualified leaf returned")?;
+        check_true(
+            auth_chain[0] != qual_chain[0],
+            "Estonian auth and qualified chains resolve distinct discovered certificates",
         )
     }
 }

@@ -2078,4 +2078,70 @@ mod tests {
             PukStatus::NoInfo
         );
     }
+
+    #[test]
+    fn estonian_pin2_change_check_handles_absent_container_and_extra_tlvs() {
+        const SW_REF_NOT_FOUND: u16 = 0x6A88;
+        const TAG_COUNTER_HI: u8 = 0xDF;
+        const TAG_COUNTER_LO: u8 = 0x21;
+        const COUNTER_LEN: u8 = 0x04;
+        const COUNTER_RETRIES: u8 = 0x03;
+        const UNLIMITED: u8 = 0xFF;
+        const UNBLOCK_NONE: u8 = 0xA5;
+        const METHOD_PIN2: u8 = 0x82;
+        const TAG_CHANGED_HI: u8 = 0xDF;
+        const TAG_CHANGED_LO: u8 = 0x2F;
+        const CHANGED_LEN: u8 = 0x01;
+        const FLAG_UNCHANGED: u8 = 0x00;
+
+        struct Stub(ResponseApdu);
+        impl CardTransport for Stub {
+            type Error = &'static str;
+            fn transmit_outcome(
+                &mut self,
+                _apdu: &CommandApdu,
+            ) -> Result<TransportOutcome, Self::Error> {
+                Ok(TransportOutcome::Response(self.0.clone()))
+            }
+            fn atr(&self) -> Result<Atr, AtrError> {
+                Atr::new(MINIMAL_DIRECT_ATR)
+            }
+        }
+
+        let [sw1, sw2] = SW_REF_NOT_FOUND.to_be_bytes();
+        let mut pre_2025 = Stub(ResponseApdu {
+            body: Vec::new(),
+            sw1,
+            sw2,
+        });
+        assert!(
+            !pre_2025
+                .pin2_requires_change_before_signing_with_scheme(PinReferenceScheme::Estonian)
+                .expect("pre-2025 6A88 degrades to false")
+        );
+
+        let [ok1, ok2] = StatusWord::Success.as_u16().to_be_bytes();
+        let mut with_extra_tlv = Stub(ResponseApdu {
+            body: vec![
+                TAG_COUNTER_HI,
+                TAG_COUNTER_LO,
+                COUNTER_LEN,
+                COUNTER_RETRIES,
+                UNLIMITED,
+                UNBLOCK_NONE,
+                METHOD_PIN2,
+                TAG_CHANGED_HI,
+                TAG_CHANGED_LO,
+                CHANGED_LEN,
+                FLAG_UNCHANGED,
+            ],
+            sw1: ok1,
+            sw2: ok2,
+        });
+        assert!(
+            with_extra_tlv
+                .pin2_requires_change_before_signing_with_scheme(PinReferenceScheme::Estonian)
+                .expect("DF 2F parsed alongside preceding TLVs")
+        );
+    }
 }

@@ -406,6 +406,12 @@ pub trait Pkcs15Ops: CardTransport {
     /// through ISO/IEC 7816-15 directory discovery (Estonian eID), return the
     /// discovered qualified-signature profile as well.
     ///
+    /// **Contact-only helper**: probes fixed FINEID slots and falls back to
+    /// `EF.DIR` (`SELECT MF`), which tears down PACE contactless channels.
+    /// Contactless / PACE callers must resolve the scheme first and call
+    /// [`Self::discover_qualified_signature_certificate`] with
+    /// `secure_channel = true`.
+    ///
     /// Propagates transport, security, and DER parse errors immediately;
     /// falls back to ISO/IEC 7816-15 discovery and then `CertSlot::SignatureAlt`
     /// only when a slot or directory file is confirmed absent (`6A82` / `6A88`).
@@ -481,6 +487,12 @@ pub trait Pkcs15Ops: CardTransport {
     /// Read the card's authentication certificate and, when resolved through
     /// ISO/IEC 7816-15 directory discovery (Estonian eID), return the
     /// discovered authentication profile as well.
+    ///
+    /// **Contact-only helper**: probes fixed FINEID slots and falls back to
+    /// `EF.DIR` (`SELECT MF`), which tears down PACE contactless channels.
+    /// Contactless / PACE callers must resolve the scheme first and call
+    /// [`Self::discover_authentication_certificate`] with
+    /// `secure_channel = true`.
     ///
     /// Propagates transport, security, and DER parse errors immediately;
     /// falls back to ISO/IEC 7816-15 discovery and then

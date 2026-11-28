@@ -188,6 +188,29 @@ const SHORT_TLV_OVERHEAD: usize = 2;
 const UNSET_KEY_REF: u8 = 0x00;
 /// Status word returned when an MF selection violates a PACE secure channel.
 const PACE_CHANNEL_LOST_SW: u16 = 0x6999;
+/// SELECT P1 value for select by DF name / AID (`04`).
+const SELECT_P1_AID: u8 = 0x04;
+/// Extra leading PIN-counter TLV emitted before `DF 2F` in EstEID GET DATA.
+const TAG_PIN_COUNTER_HI: u8 = 0xDF;
+const TAG_PIN_COUNTER_LO: u8 = 0x21;
+const PIN_COUNTER_TLV_LEN: u8 = 0x04;
+const PIN_COUNTER_UNLIMITED: u8 = 0xFF;
+const PIN_COUNTER_UNBLOCK: u8 = 0xA5;
+const PIN_COUNTER_PIN2_METHOD: u8 = 0x82;
+/// Full `P1=08` EstEID auth cert path below MF (`ADF1/3411`).
+const ESTONIAN_AUTH_CERT_PATH: [u8; FID_LEN + FID_LEN] = [
+    FID_ADF1[0],
+    FID_ADF1[1],
+    FID_ESTONIAN_AUTH_CERT[0],
+    FID_ESTONIAN_AUTH_CERT[1],
+];
+/// Full `P1=08` EstEID sign cert path below MF (`ADF2/3421`).
+const ESTONIAN_SIGN_CERT_PATH: [u8; FID_LEN + FID_LEN] = [
+    FID_ADF2[0],
+    FID_ADF2[1],
+    FID_ESTONIAN_SIGN_CERT[0],
+    FID_ESTONIAN_SIGN_CERT[1],
+];
 
 fn ber_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(value.len().saturating_add(SHORT_TLV_OVERHEAD));
@@ -462,6 +485,13 @@ impl SyntheticCard {
                 };
                 return respond(
                     vec![
+                        TAG_PIN_COUNTER_HI,
+                        TAG_PIN_COUNTER_LO,
+                        PIN_COUNTER_TLV_LEN,
+                        self.pin_tries.get(),
+                        PIN_COUNTER_UNLIMITED,
+                        PIN_COUNTER_UNBLOCK,
+                        PIN_COUNTER_PIN2_METHOD,
                         PIN_CHANGED_TAG_HI,
                         PIN_CHANGED_TAG_LO,
                         PIN_CHANGED_LEN,
@@ -486,7 +516,10 @@ impl SyntheticCard {
             let data = apdu
                 .get(APDU_DATA_INDEX..APDU_DATA_INDEX.saturating_add(data_len))
                 .unwrap_or(&[]);
-            if self.forbid_mf_select && p1 == Some(SELECT_P1_MF_OR_FID) && data == FID_MF {
+            if self.forbid_mf_select
+                && matches!(p1, Some(SELECT_P1_MF_OR_FID | SELECT_P1_AID))
+                && data == FID_MF
+            {
                 return respond(Vec::new(), StatusWord::from_u16(PACE_CHANNEL_LOST_SW));
             }
             if data == FID_TOKEN_INFO {
@@ -501,12 +534,12 @@ impl SyntheticCard {
                 self.selected_file = SelectedFile::Aod;
             } else if self.scheme == PinReferenceScheme::Estonian
                 && p1 == Some(SELECT_P1_ABS_PATH)
-                && data.ends_with(&FID_ESTONIAN_AUTH_CERT)
+                && data == ESTONIAN_AUTH_CERT_PATH
             {
                 self.selected_file = SelectedFile::AuthCertificate;
             } else if self.scheme == PinReferenceScheme::Estonian
                 && p1 == Some(SELECT_P1_ABS_PATH)
-                && data.ends_with(&FID_ESTONIAN_SIGN_CERT)
+                && data == ESTONIAN_SIGN_CERT_PATH
             {
                 self.selected_file = SelectedFile::SignCertificate;
             } else {

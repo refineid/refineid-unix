@@ -1148,16 +1148,26 @@ impl Ui {
 
         let max_len = window::signing_pin_max_length(state);
         self.pin2_prompt.limit.set(max_len);
-        let prompt_target_changed = self.pin2_prompt.window.get_visible()
+        let prompt_was_visible = self.pin2_prompt.window.get_visible();
+        let prompt_target_changed = prompt_was_visible
             && (window::local_card_identity_key(state) != *self.pin2_prompt.target_key.borrow()
                 || self
                     .pin2_prompt
                     .target_batch_revision
                     .get()
                     .is_some_and(|rev| rev != state.batch_revision));
-        if !window::can_sign(state) || prompt_target_changed {
+        if prompt_target_changed {
+            let expected_serial = self.pin2_prompt.target_serial.borrow().clone();
+            let expected_batch_revision = self.pin2_prompt.target_batch_revision.get();
             self.close_pin2_prompt();
-        } else if self.pin2_prompt.window.get_visible() {
+            self.controller.handle_intent(UserIntent::SignDocuments {
+                pin2: None,
+                expected_serial,
+                expected_batch_revision,
+            });
+        } else if !window::can_sign(state) {
+            self.close_pin2_prompt();
+        } else if prompt_was_visible {
             let current = self.pin2_prompt.entry.text();
             let kept = Zeroizing::new(digits_only(&current, max_len));
             if kept.as_str() != current.as_str() {
@@ -1273,7 +1283,8 @@ impl Ui {
             .set_visible(content == WindowContent::Activation);
         if content == WindowContent::Activation {
             let current_key = window::local_card_identity_key(state);
-            if *self.activation.card_key.borrow() != current_key {
+            let activation_card_changed = *self.activation.card_key.borrow() != current_key;
+            if activation_card_changed {
                 *self.activation.card_key.borrow_mut() = current_key;
                 for entry in &self.activation.entries {
                     entry.set_text("");
@@ -1291,12 +1302,15 @@ impl Ui {
             {
                 limit.set(digits);
             }
+            if entered || activation_card_changed {
+                self.activation.code.grab_focus();
+            }
         } else {
             *self.activation.card_key.borrow_mut() = None;
             *self.activation.target_serial.borrow_mut() = None;
-        }
-        if entered && content == WindowContent::Activation {
-            self.activation.code.grab_focus();
+            for entry in &self.activation.entries {
+                entry.set_text("");
+            }
         }
 
         // The documents section.
@@ -1424,13 +1438,18 @@ impl Ui {
             }
         }
 
-        let tasks = Recovery::tasks(recovery);
+        let tasks = Recovery::tasks_for(state);
         for (task, button) in &pin.task_buttons {
             button.set_visible(tasks.contains(task));
         }
         pin.tasks.set_visible(!tasks.is_empty());
         pin.form.set_visible(!tasks.is_empty());
-        let preferred = Recovery::initial_task(recovery, state.pin2_requires_change_before_signing);
+        if tasks.is_empty() {
+            for entry in &pin.entries {
+                entry.set_text("");
+            }
+        }
+        let preferred = Recovery::initial_task_for(state);
         let auto_opening = window::opens_pin_codes_automatically(state)
             && current_key.is_some()
             && *self.opened_for_card_key.borrow() != current_key;
@@ -1461,7 +1480,7 @@ impl Ui {
                 item.add_css_class("error");
                 item.append(&gtk4::Image::from_icon_name(BELOW_FLOOR_ICON));
             } else {
-                item.add_css_class("notice-orange");
+                item.add_css_class("dim-label");
             }
             pin.attempts_entries.append(&item);
         }
