@@ -28,7 +28,10 @@ jobs:
       - name: Squash merge when eligible
         id: merge
         run: |
-          gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"
+          if ! gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"; then
+            sleep "$GITHUB_STATE_RETRY_INTERVAL"
+            gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"
+          fi
           for ((attempt = 0; attempt < MERGE_CONFIRM_ATTEMPTS; attempt++)); do
             merge_sha=$(gh pr view "$PR_URL" --json state,mergeCommit \
               --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
@@ -36,12 +39,12 @@ jobs:
               printf 'merge_sha=%s\n' "$merge_sha" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            sleep "$MERGE_CONFIRM_INTERVAL"
+            sleep "$GITHUB_STATE_RETRY_INTERVAL"
           done
           echo "::notice::Merge still pending. The scheduled audit will check it after it lands."
         env:
           MERGE_CONFIRM_ATTEMPTS: "6"
-          MERGE_CONFIRM_INTERVAL: "5"
+          GITHUB_STATE_RETRY_INTERVAL: "5"
           GH_TOKEN: ${{ github.token }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_URL: ${{ github.event.pull_request.html_url }}
