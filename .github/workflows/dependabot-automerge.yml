@@ -1,0 +1,48 @@
+# Copyright 2026 Petri Koistinen
+name: Dependabot auto-merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize]
+
+permissions: {}
+
+jobs:
+  merge:
+    # GitHub's built-in token cannot update workflow files.
+    if: >-
+      github.event.sender.login == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'dependabot/cargo/') &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      merge_sha: ${{ steps.merge.outputs.merge_sha }}
+    steps:
+      # Use only PR metadata with the write token.
+      - name: Squash merge when eligible
+        id: merge
+        run: |
+          gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"
+          gh pr view "$PR_URL" --json state,mergeCommit \
+            --jq 'select(.state == "MERGED") | "merge_sha=" + .mergeCommit.oid' \
+            >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+
+  audit:
+    needs: merge
+    if: needs.merge.outputs.merge_sha != ''
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/dependency-audit.yml
+    with:
+      ref: ${{ needs.merge.outputs.merge_sha }}
