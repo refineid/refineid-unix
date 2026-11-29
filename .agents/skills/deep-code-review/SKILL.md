@@ -46,9 +46,13 @@ family instead of using weaker reviewers while premier models are available.
 Keep review proportional to risk:
 - **Self-review (0 external reviewers)**: documentation-only changes (guides,
   troubleshooting, non-normative prose), formatting, owner-stated exact edits,
-  and trivial UI/window-hint adjustments.
-- **Standard review (1 non-author reviewer)**: non-trivial code changes outside
-  the deep-review categories.
+  trivial UI/window-hint adjustments, downstream lockfile refreshes tracking
+  an already-reviewed core/upstream `main` (prefer `track-core-main.yml`
+  dispatch when present), and routine version-only dependency/lockfile bumps
+  from the same trusted source with no code, feature, or override changes.
+- **Standard review (1 non-author reviewer)**: non-trivial code changes and
+  dependency changes that add new crates/sources, change features or
+  overrides, or require code edits outside the deep-review categories.
 - **Deep review (2+ distinct non-author families)**: protocol, cryptography,
   concurrency, state-machine, security-critical, signing, release-integrity,
   or shared cross-platform contract changes.
