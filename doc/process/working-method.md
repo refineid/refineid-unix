@@ -268,6 +268,10 @@ independent review, run as this repository's AGENTS.md describes.
     always, never, do not, cannot, prohibited, or not allowed, in
     any letter case), and changes no program text such as UI
     strings, log formats, error messages, or test-asserted text;
+    non-normative documentation additions and updates (install guides,
+    troubleshooting, and desktop notes that do not alter specifications,
+    security invariants, gates, or agent authority); trivial single-file
+    UI or window-hint adjustments with no security or protocol effect;
     and owner-stated exact changes applied verbatim with no other
     diff apart from hook-maintained lockfile and version-stamp
     refreshes.
@@ -277,14 +281,21 @@ independent review, run as this repository's AGENTS.md describes.
     agent may self-review.
   - Record the matching markers as lines in the squash body, one per
     category touched: `Self-reviewed: wording only; meaning
-    unchanged`, `Self-reviewed: formatting only`, or `Self-reviewed:
-    link fix only`. Comment prose corrections take the wording
+    unchanged`, `Self-reviewed: formatting only`, `Self-reviewed:
+    link fix only`, `Self-reviewed: non-normative documentation only`,
+    `Self-reviewed: trivial UI tweak`, or `Self-reviewed: owner-stated
+    exact change`. Comment prose corrections take the wording
     marker. No separate justification document or owner approval is
     needed.
 - Consequential changes: every change not eligible for self-review
   requires independent review. In particular, semantic changes to
   credential custody, trust decisions, cryptography, protocol state,
-  or card retry behavior always require independent review.
+  or card retry behavior always require independent review. After an
+  independent review passes with zero Critical and zero High findings,
+  applying minor wording, comment, or documentation polish does not
+  require another external review round; re-review only when
+  substantive logic, security, protocol, cryptography, concurrency, or
+  signing behavior changes.
 - Semantic effect over line count: judge by semantic effect, not line
   count or file extension. Any logic, signature, or control-flow change
   requires independent review, even if one line. If the effect is
