@@ -158,32 +158,42 @@ every rebuild.
 
 ### XFCE (`xfwm4`) window placement
 
-By default, XFCE's `xfwm4` sets `/general/placement_mode` to `center` and
-`/general/placement_ratio` to `20` (percent of monitor area). Any window
-smaller than 20% of the screen bypasses smart non-overlapping placement
-and is dumped directly on the center of the monitor. Because RefineID's
-main window (`560x191`) and its peer `PIN Codes` window (`560x240`) are
-both well below 20% of a desktop display -- and GTK 4 provides no
-client-side window positioning -- `xfwm4` stacks `PIN Codes` directly on
-top of the main window whenever `PIN Codes` opens.
+Upstream XFCE's `xfwm4` defaults to `/general/placement_mode` = `center`
+and `/general/placement_ratio` = `20` (percent of monitor area). Any
+window smaller than 20% of the screen bypasses smart non-overlapping
+placement and is placed on the center of the monitor. Because RefineID's
+main window and its peer `PIN Codes` window (each 560 px wide and a few
+hundred px tall) are both well below 20% of a typical desktop display --
+and GTK 4 provides no client-side window positioning -- `xfwm4` centers
+both on the monitor so `PIN Codes` lands directly on top of the main
+window.
 
 Enable smart placement for windows of all sizes as the desktop user
-inside the XFCE session:
+inside the XFCE session (this is a per-user `xfwm4` preference affecting
+small windows across all applications in the session):
 
 ```sh
-xfconf-query -c xfwm4 -p /general/placement_ratio -s 0
+xfconf-query -c xfwm4 -p /general/placement_ratio -n -t int -s 0
 ```
 
-(Equivalently: **Settings -> Window Manager Tweaks -> Placement ->
-Minimum size of windows to trigger smart placement -> Small (`0`)**.)
-`RefineID` and `PIN Codes` then open cleanly side by side without
-overlapping.
+(Equivalently: **Settings -> Window Manager Tweaks -> Placement**, drag
+the **Minimum size of windows to trigger smart placement** slider all
+the way left to **Small (`0`)**.) `xfwm4` then places `PIN Codes` in
+free screen space instead of centering it over the main window.
 
 When applying this over SSH rather than from a terminal inside XFCE,
-target the live D-Bus session bus that `xfwm4` is actually connected to
+pass the live D-Bus socket that `xfwm4` is actually connected to
 (`sockstat -u | grep xfwm4`), not an autolaunched
-`~/.dbus/session-bus/*` file; writing to a different bus spawns a
-separate `xfconfd` that the running `xfwm4` ignores.
+`~/.dbus/session-bus/*` file:
+
+```sh
+DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/dbus-..." \
+    xfconf-query -c xfwm4 -p /general/placement_ratio -n -t int -s 0
+```
+
+Writing to a different bus spawns a separate `xfconfd` that the running
+`xfwm4` ignores (and whose edits to `xfwm4.xml` the real `xfconfd` may
+later overwrite).
 
 ## 6. Browsers
 
