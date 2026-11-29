@@ -756,7 +756,7 @@ impl Ui {
 
         window.set_child(Some(&root));
         let pin2_prompt = build_pin2_prompt(&window);
-        let pin_codes = build_pin_codes(&window);
+        let pin_codes = build_pin_codes();
 
         let ui = Rc::new(Self {
             controller: Arc::clone(controller),
@@ -1653,10 +1653,14 @@ fn build_activation(controller: &Arc<RefineIdController>) -> ActivationWidgets {
     }
 }
 
-fn build_pin_codes(parent: &gtk4::Window) -> PinCodesWidgets {
+/// Build the standalone `PIN Codes` peer window.
+///
+/// Deliberately omits `transient_for` so window managers place it beside the
+/// main window rather than centering it on top and locking its z-order above
+/// the main window (matching macOS `PinCodesWindow`).
+fn build_pin_codes() -> PinCodesWidgets {
     let window = gtk4::Window::builder()
         .title(window::PIN_CODES)
-        .transient_for(parent)
         .default_width(WINDOW_WIDTH)
         .build();
     let root = column();
