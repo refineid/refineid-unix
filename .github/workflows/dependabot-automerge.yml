@@ -29,10 +29,19 @@ jobs:
         id: merge
         run: |
           gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"
-          gh pr view "$PR_URL" --json state,mergeCommit \
-            --jq 'select(.state == "MERGED") | "merge_sha=" + .mergeCommit.oid' \
-            >> "$GITHUB_OUTPUT"
+          for ((attempt = 0; attempt < MERGE_CONFIRM_ATTEMPTS; attempt++)); do
+            merge_sha=$(gh pr view "$PR_URL" --json state,mergeCommit \
+              --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
+            if [[ -n "$merge_sha" ]]; then
+              printf 'merge_sha=%s\n' "$merge_sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep "$MERGE_CONFIRM_INTERVAL"
+          done
+          echo "::notice::Merge still pending. The scheduled audit will check it after it lands."
         env:
+          MERGE_CONFIRM_ATTEMPTS: "6"
+          MERGE_CONFIRM_INTERVAL: "5"
           GH_TOKEN: ${{ github.token }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_URL: ${{ github.event.pull_request.html_url }}
