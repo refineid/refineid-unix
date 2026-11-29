@@ -237,6 +237,7 @@ impl RefineIdController {
     /// the local readers.
     pub fn start(self: &Arc<Self>) {
         drop(refineid_client::trusted_lists::fetch_in_background());
+        self.seed_reader_presence();
         self.refresh_phones();
         self.refresh_cards();
 
@@ -247,6 +248,26 @@ impl RefineIdController {
         let controller = Arc::clone(self);
         thread::spawn(move || {
             controller.run_phone_watch();
+        });
+    }
+
+    /// Seed `state.reader` from an APDU-free PC/SC presence query so the first
+    /// window frame reflects an already-inserted local card instead of flashing
+    /// a transient no-reader or remote-pairing prompt on startup.
+    fn seed_reader_presence(&self) {
+        if let Ok(signature) = refineid_lib_pcsc::presence_signature() {
+            self.apply_reader_presence(&signature);
+        }
+    }
+
+    fn apply_reader_presence(&self, signature: &[(String, bool)]) {
+        let reader = ReaderPresence::from_signature(signature);
+        self.forget_can_on_change(signature);
+        self.update_state(|state| {
+            state.reader = reader;
+            if reader != ReaderPresence::Card {
+                state.can_request = None;
+            }
         });
     }
 
@@ -2398,5 +2419,27 @@ mod tests {
         )));
         assert_eq!(controller.state().sign_format, SignFormat::AsicE);
         assert_eq!(controller.state().batch_revision, rev);
+    }
+
+    #[test]
+    fn seeding_local_card_presence_suppresses_startup_pairing_prompt() {
+        let controller = RefineIdController::with_switch_directory(None, |_| {});
+        controller.handle_intent(UserIntent::SetRemoteUse(true));
+        assert_eq!(
+            crate::window::WindowContent::derive(&controller.state()),
+            crate::window::WindowContent::PairingPrompt
+        );
+
+        controller.apply_reader_presence(&[("ACS ACR39U ICC Reader 00 00".to_owned(), true)]);
+        let state = controller.state();
+        assert_eq!(state.reader, ReaderPresence::Card);
+        assert_eq!(
+            crate::window::IdentityLine::derive(&state),
+            crate::window::IdentityLine::Reading
+        );
+        assert_eq!(
+            crate::window::WindowContent::derive(&state),
+            crate::window::WindowContent::LineOnly
+        );
     }
 }
