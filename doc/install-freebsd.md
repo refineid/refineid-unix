@@ -156,6 +156,35 @@ install -m 444 packaging/zsh/_refineid /usr/local/share/zsh/site-functions/
 RefineID then appears in the xfce application menu. Reinstall after
 every rebuild.
 
+### XFCE (`xfwm4`) window placement
+
+By default, XFCE's `xfwm4` sets `/general/placement_mode` to `center` and
+`/general/placement_ratio` to `20` (percent of monitor area). Any window
+smaller than 20% of the screen bypasses smart non-overlapping placement
+and is dumped directly on the center of the monitor. Because RefineID's
+main window (`560x191`) and its peer `PIN Codes` window (`560x240`) are
+both well below 20% of a desktop display -- and GTK 4 provides no
+client-side window positioning -- `xfwm4` stacks `PIN Codes` directly on
+top of the main window whenever `PIN Codes` opens.
+
+Enable smart placement for windows of all sizes as the desktop user
+inside the XFCE session:
+
+```sh
+xfconf-query -c xfwm4 -p /general/placement_ratio -s 0
+```
+
+(Equivalently: **Settings -> Window Manager Tweaks -> Placement ->
+Minimum size of windows to trigger smart placement -> Small (`0`)**.)
+`RefineID` and `PIN Codes` then open cleanly side by side without
+overlapping.
+
+When applying this over SSH rather than from a terminal inside XFCE,
+target the live D-Bus session bus that `xfwm4` is actually connected to
+(`sockstat -u | grep xfwm4`), not an autolaunched
+`~/.dbus/session-bus/*` file; writing to a different bus spawns a
+separate `xfconfd` that the running `xfwm4` ignores.
+
 ## 6. Browsers
 
 Neither browser is configured by the user. The module is installed on a
