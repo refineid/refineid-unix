@@ -13,6 +13,10 @@ on:
     paths:
       - '**/Cargo.lock'
   workflow_dispatch:
+  # A merge made with GITHUB_TOKEN does not trigger the push workflow.
+  workflow_run:
+    workflows: [Dependabot auto-merge]
+    types: [completed]
 
 concurrency:
   group: ${{ github.workflow }}
@@ -28,6 +32,10 @@ env:
 
 jobs:
   audit:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.actor.login == 'dependabot[bot]')
     name: Audit the lock files against the RustSec advisory database
     runs-on: ubuntu-latest
     steps:
