@@ -253,7 +253,8 @@ independent review, run as this repository's AGENTS.md describes.
   trivial change whose complete effect is readily apparent from the
   diff and that changes none of the following: executable behavior,
   security policy, protocol meaning, dependencies (their identity,
-  versions, sources, features, or overrides), build or release
+  sources, features, or overrides, or version bumps accompanied by
+  code changes), build or release
   behavior, gates, verification commands, or instructions governing
   agent authority or review procedure.
   - Eligible cases (exhaustive): comment prose corrections
@@ -272,6 +273,14 @@ independent review, run as this repository's AGENTS.md describes.
     troubleshooting, and desktop notes that do not alter specifications,
     security invariants, gates, or agent authority); trivial single-file
     UI or window-hint adjustments with no security or protocol effect;
+    downstream lockfile refreshes tracking an already-reviewed
+    `refineid-core` `main` revision (prefer dispatching
+    `track-core-main.yml` rather than opening a manual pull request
+    when immediate propagation is needed); routine version-only
+    dependency/lockfile bumps from the same trusted registry/source
+    with no new crates, source changes, feature/override changes, or
+    code changes (verified by the repository's build, test, audit, and
+    vet gates);
     and owner-stated exact changes applied verbatim with no other
     diff apart from hook-maintained lockfile and version-stamp
     refreshes.
@@ -283,8 +292,9 @@ independent review, run as this repository's AGENTS.md describes.
     category touched: `Self-reviewed: wording only; meaning
     unchanged`, `Self-reviewed: formatting only`, `Self-reviewed:
     link fix only`, `Self-reviewed: non-normative documentation only`,
-    `Self-reviewed: trivial UI tweak`, or `Self-reviewed: owner-stated
-    exact change`. Comment prose corrections take the wording
+    `Self-reviewed: trivial UI tweak`, `Self-reviewed: lockfile/dependency
+    version refresh only`, or `Self-reviewed: owner-stated exact change`.
+    Comment prose corrections take the wording
     marker. No separate justification document or owner approval is
     needed.
 - Consequential changes: every change not eligible for self-review
