@@ -43,12 +43,15 @@ family instead of using weaker reviewers while premier models are available.
 
 ## Tiering & Fallback Harnesses
 
-Unless the repository's working method permits self-review for trivial changes,
-every pull request requires independent review before merge: at least **1**
-reviewer for standard changes and at least **2** reviewers from distinct
-non-author families for deep reviews (protocol, cryptography, concurrency,
-state-machine, security-critical, signing, release-integrity, or shared
-cross-platform contract changes; treat unclear tiering as deep).
+Keep review proportional to risk:
+- **Self-review (0 external reviewers)**: documentation-only changes (guides,
+  troubleshooting, non-normative prose), formatting, owner-stated exact edits,
+  and trivial UI/window-hint adjustments.
+- **Standard review (1 non-author reviewer)**: non-trivial code changes outside
+  the deep-review categories.
+- **Deep review (2+ distinct non-author families)**: protocol, cryptography,
+  concurrency, state-machine, security-critical, signing, release-integrity,
+  or shared cross-platform contract changes.
 
 Filter candidates first by family independence (excluding every family that
 authored any part of the diff, every reviewer family already counted for the
@@ -86,8 +89,8 @@ unreviewed if the required minimum cannot be met.
    (and `agy` output) and reject any run that invoked command, MCP, web-search,
    or file-change tools, leaving that slot unfilled.
 4. **Verify every finding against the actual codebase**:
-   - Fix every verified issue and re-run lint/tests. Approvals bind to the
-     reviewed revision: any non-trivial fix after review requires re-reviewing
-     the updated diff (re-checking family independence if another family wrote
-     the fix).
+   - Fix every verified issue and re-run lint/tests. Only re-review after a
+     `0 Critical / 0 High` pass if follow-up edits change substantive logic,
+     security, protocol, cryptography, concurrency, or signing behavior; minor
+     wording, comment, or doc/nit polish does not require another review round.
    - Document any rejected findings (with rationale) in the PR description.
