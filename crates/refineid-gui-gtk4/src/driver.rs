@@ -489,15 +489,25 @@ impl UiDriver for Gtk4Driver {
         Self::load_css();
 
         let ui = Ui::build(&controller);
+        let receiver = self.receiver.take();
+        if let Some(receiver) = &receiver {
+            // Discard startup snapshots emitted before the window is built;
+            // `controller.state()` below already holds the freshest snapshot.
+            while receiver.try_recv().is_ok() {}
+        }
         ui.apply(&controller.state());
 
-        if let Some(receiver) = self.receiver.take() {
+        if let Some(receiver) = receiver {
             let polled = Rc::downgrade(&ui);
             glib::timeout_add_local(STATE_POLL, move || {
                 let Some(ui) = polled.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
+                let mut latest = None;
                 while let Ok(state) = receiver.try_recv() {
+                    latest = Some(state);
+                }
+                if let Some(state) = latest {
                     ui.apply(&state);
                 }
                 glib::ControlFlow::Continue
