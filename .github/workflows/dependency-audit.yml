@@ -20,7 +20,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: dependency-audit
   cancel-in-progress: false
 
 permissions:
