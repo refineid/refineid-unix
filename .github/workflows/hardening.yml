@@ -1,0 +1,87 @@
+name: hardening
+
+# Separate nightly and manual hardening checks on Linux. Never
+# triggered on pull requests so PR review stays fast.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 3 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: Coverage (llvm-cov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev pkg-config
+
+      - name: Install llvm-tools component
+        run: rustup component add llvm-tools
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Measure coverage on headless workspace crates
+        run: >
+          cargo llvm-cov --locked --summary-only
+          -p refineid-lib-core
+          -p refineid-lib-pcsc
+          -p refineid-lib-tls
+          -p refineid-gui-core
+          -p refineid-rapp-core
+          -p refineid-dev-errors
+
+  mutants:
+    name: Mutation testing (cargo-mutants)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-mutants
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run cargo-mutants on pure crates
+        run: |
+          set -uo pipefail
+          rc=0
+          cargo mutants \
+            -p refineid-lib-core \
+            -p refineid-lib-tls \
+            -p refineid-gui-core \
+            -p refineid-rapp-core \
+            -p refineid-dev-errors \
+            --jobs 2 \
+            --timeout 120 \
+            -- --locked || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            echo "::warning::cargo-mutants found surviving mutants (see log for details)"
+            exit 0
+          fi
+          exit "$rc"
