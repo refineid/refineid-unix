@@ -302,11 +302,11 @@ record for RAPP and its applications.
   the diff, unless the change is eligible for self-review.
 - Deep reviews -- protocol, cryptography, concurrency, state-machine,
   security-critical, signing, or shared cross-platform contract
-  changes (and any change whose tier is unclear) -- require at least
-  two reviewers from distinct non-author families. Run all available
-  eligible premier families in parallel; if fewer than two eligible
-  premier families are available, fill the remaining required slot from
-  the fallback list below.
+  changes (and any change whose tier is unclear) -- use one premier
+  reviewer from a family distinct from every authoring family. Run
+  that reviewer alone: never invoke two reviewers for the same diff
+  and never run reviewers in parallel. A second reviewer needs the
+  owner's explicit request.
 - Premier reviewers (as of 2026-11; pick families distinct from every
   authoring family at the strongest available reasoning tier):
   - **Anthropic**: `agy` with `claude-opus-5-5-high`
@@ -323,16 +323,14 @@ record for RAPP and its applications.
   the strongest currently available frontier model per family instead
   of using weaker reviewers while premier models are available.
 - Filter candidates first by family independence, authorization, and
-  availability, and fill required slots from eligible premier families
-  first. Use fallback harnesses -- `claude`, `opencode`, or `muse` --
-  only per unfilled required slot when no eligible premier family
-  remains available due to missing CLI, authorization, quota, outage,
-  or same-family exclusion, selecting the strongest listed model whose
-  training organization differs from every authoring family and from
-  every reviewer family already counted for the diff. If the required
-  minimum of independent reviewers (one for standard review, two for
-  deep review) cannot be met, stop and report to the owner instead of
-  merging unreviewed.
+  availability, and prefer an eligible premier family over a fallback
+  harness. Use fallback harnesses -- `claude`, `opencode`, or `muse`
+  -- only when no eligible premier family remains available due to
+  missing CLI, authorization, quota, outage, or same-family exclusion,
+  selecting the strongest listed model whose training organization
+  differs from every authoring family. If the independent reviewer
+  cannot be obtained, stop and report to the owner instead of merging
+  unreviewed.
 - A model family is the organization that trained the model (human-only
   authorship excludes no family). When a reviewer's family is
   uncertain, treat it as same-family and skip it; if an AI author's
