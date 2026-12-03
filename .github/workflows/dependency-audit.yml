@@ -3,7 +3,10 @@ name: dependency-audit
 # Runs after the fact, never on a pull request: it must not slow the
 # review of a change. A pinned dependency that gains an advisory is
 # caught here and reported to the maintainer, who is assigned to the
-# issue and so notified by GitHub.
+# issue and so notified by GitHub. The report names each finding by crate,
+# locked version and advisory, so the issue is actionable without opening
+# the run; advisory identifiers, crate names and patched versions are
+# public, and no advisory prose is copied.
 on:
   schedule:
     - cron: '0 5 * * 1'
@@ -51,9 +54,32 @@ jobs:
         id: audit
         run: |
           status=0
+          report="$RUNNER_TEMP/advisories.md"
+          : > "$report"
           for dir in $LOCK_DIRS; do
             echo "::group::$dir"
-            cargo audit --file "$dir/Cargo.lock" || status=1
+            json=$(mktemp "$RUNNER_TEMP/audit-XXXXXX")
+            if cargo audit --file "$dir/Cargo.lock" --json > "$json"; then
+              echo "no advisory in $dir"
+            else
+              status=1
+              findings=$(jq -r '
+                .vulnerabilities.list[]?
+                | ("- `\(.package.name)` \(.package.version): \(.advisory.id)"
+                   + " (patched: \(if (.versions.patched | length) > 0 then (.versions.patched | map("`\(.)`") | join(" or ")) else "none published" end))")
+              ' "$json") || {
+                echo "::error::could not read the audit report for $dir" >&2
+                findings=''
+              }
+              if [ -z "$findings" ]; then
+                echo "::error::cargo audit failed for $dir without naming a vulnerability" >&2
+                cargo audit --file "$dir/Cargo.lock" || true
+                findings='The audit failed without naming a vulnerability; its cause is in the step log.'
+              else
+                printf '%s\n' "$findings"
+              fi
+              printf 'Lock file `%s`:\n\n%s\n\n' "$dir" "$findings" >> "$report"
+            fi
             echo "::endgroup::"
           done
           exit $status
@@ -64,11 +90,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          report="$RUNNER_TEMP/advisories.md"
+          if [ -s "$report" ]; then
+            details=$(cat "$report")
+          else
+            echo "::warning::the audit report is empty or missing: $report" >&2
+            details='The audit stopped before it could list its findings; see the run log.'
+          fi
           gh label create dependency-audit --description 'A dependency carries a published advisory' --color B60205 --force
           number=$(gh issue list --label dependency-audit --state open --json number --jq '.[0].number')
           if [ -z "$number" ]; then
             gh issue create --title 'Dependency audit failed' --label dependency-audit --assignee "$MAINTAINER" \
-              --body "The scheduled advisory audit failed. See the run: $RUN_URL"
+              --body "$(printf 'The dependency audit failed.\n\n%s\n\nRun: %s' "$details" "$RUN_URL")"
           else
-            gh issue comment "$number" --body "The advisory audit failed again: $RUN_URL"
+            gh issue comment "$number" \
+              --body "$(printf 'The dependency audit failed again.\n\n%s\n\nRun: %s' "$details" "$RUN_URL")"
           fi
