@@ -44,7 +44,7 @@
   `script/install-githook.sh`; keep `core.hooksPath=script/githook` active and
   never bypass or disable the hooks. Pre-commit checks formatting and the
   workspace; pre-push runs the complete local build, test, Clippy, and rustdoc
-  floor. GitHub Nix builds are available manually and run weekly for both
+  floor. GitHub Nix builds are available manually and run daily for both
   x86_64 and arm64 coverage; they do not replace local hooks.
 - Rust follows the latest stable release (`rust-toolchain.toml` selects the
   stable channel); never pin a release.

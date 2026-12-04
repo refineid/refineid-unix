@@ -65,7 +65,7 @@ script/install-githook.sh
 The pre-commit hook checks formatting and the workspace; the pre-push hook
 runs the complete build, test, Clippy, and rustdoc floor. Keep the hooks
 enabled for every commit and push. GitHub's Nix workflow is an optional
-manual run plus a weekly build for both x86_64 and arm64; it complements the
+manual run plus a daily build for both x86_64 and arm64; it complements the
 native local gates without repeating them on every push and pull request.
 
 ### Managing build cache

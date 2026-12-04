@@ -87,8 +87,7 @@ which across dozens of worktrees can exhaust disk space quickly.
    as AGENTS.md describes.
 4. Squash-merge after the local gates pass and the review is complete, so
    the `main` history stays linear. The pull request preserves the branch
-   history; the manual Nix workflow is a portability check, not a merge
-   gate.
+   history; the Nix workflow is a portability check, not a merge gate.
 5. Remove the worktree (`git worktree remove`), delete the branch, and
    fast-forward local main.
 
