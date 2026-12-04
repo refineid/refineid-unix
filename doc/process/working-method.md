@@ -47,7 +47,7 @@ Instructions fall into three categories:
   risk. Worktrees are not simplifiable: the main checkout is never
   edited directly. A simplified brief keeps every field of the brief
   template; simplification shortens prose, never drops fields. The
-  review tier is never simplifiable.
+  front agent selects the review tier as described below.
 
 ## Feedback drives the work
 
@@ -62,8 +62,8 @@ developer or an agent. The loops are:
   documentation checks; code, mixed changes and unknown paths run the strict
   engineering floor. Never bypass the hooks. Continuous integration reports problems after the merge; it never
   gates one.
-- **Review** reads every diff before it merges: trivial changes may be
-  self-reviewed; consequential diffs need independent review by a model
+- **Review** reads every diff before it merges: the front agent may
+  self-review directly verifiable low-risk changes; other diffs need independent review by a model
   from a different family than the one that wrote the change, run as
   this repository's AGENTS.md describes. See [Review](#review) below.
 - **STPA** (System-Theoretic Process Analysis) names the feedback each
@@ -206,7 +206,7 @@ the implementation agent rules.
   agent directly, it stands down rather than fight for the machine.
 - Scans the diff, and every text it publishes, for personal data (see
   below) and secrets.
-- Runs independent review, except for self-reviewed trivial changes;
+- Runs independent review, when the selected tier calls for it;
   fixes or rejects each finding, and lists the rejected ones with the
   reason in the pull request.
 - A hardware acceptance item (a real card must complete something)
@@ -220,7 +220,7 @@ the implementation agent rules.
   build, dependencies, or behavior); when in doubt, install. The
   squash carries a body composed from the branch's commits, passed
   explicitly, so no footer reaches history, with the sole exception
-  of the required `Self-reviewed:` marker for self-reviewed trivial
+  of the required `Self-reviewed:` marker for self-reviewed
   changes.
 - Removes the worktree and deletes the branch only after the merge is
   confirmed, each in its own step. Destructive commands are never
@@ -245,74 +245,41 @@ the implementation agent rules.
 
 ## Review
 
-Review is tiered: every change is reviewed before merge. Trivial changes
-may be self-reviewed as described below; every other change needs
-independent review, run as this repository's AGENTS.md describes.
+The front agent chooses the review level from the effect of the complete change,
+the consequences of an error, and what the available checks establish.
 
-- Self-review for trivial changes: the front agent self-reviews a
-  trivial change whose complete effect is readily apparent from the
-  diff and that changes none of the following: executable behavior,
-  security policy, protocol meaning, dependencies (their identity,
-  sources, features, or overrides, or version bumps accompanied by
-  code changes), build or release
-  behavior, gates, verification commands, or instructions governing
-  agent authority or review procedure.
-  - Eligible cases (exhaustive): comment prose corrections
-    (excluding doctests, doc attributes, code blocks, and tool
-    directives such as lint suppressions or formatter controls,
-    which can execute or change tool behavior), output of the
-    repository's own formatter and nothing else, broken
-    documentation links with an unambiguous replacement, and minor
-    wording in documentation prose that preserves meaning, touches
-    no sentence stating a requirement, constraint, or invariant
-    (such as sentences carrying MUST, SHALL, SHOULD, REQUIRED,
-    always, never, do not, cannot, prohibited, or not allowed, in
-    any letter case), and changes no program text such as UI
-    strings, log formats, error messages, or test-asserted text;
-    non-normative documentation additions and updates (install guides,
-    troubleshooting, and desktop notes that do not alter specifications,
-    security invariants, gates, or agent authority); trivial single-file
-    UI or window-hint adjustments with no security or protocol effect;
-    downstream lockfile refreshes tracking an already-reviewed
-    `refineid-core` `main` revision (prefer dispatching
-    `track-core-main.yml` rather than opening a manual pull request
-    when immediate propagation is needed); routine version-only
-    dependency/lockfile bumps from the same trusted registry/source
-    with no new crates, source changes, feature/override changes, or
-    code changes (verified by the repository's build, test, audit, and
-    vet gates);
-    and owner-stated exact changes applied verbatim with no other
-    diff apart from hook-maintained lockfile and version-stamp
-    refreshes.
-  - Run the repository's scope-selected gate floor; another agent's review is not
-    required. For delegated trivial work, the front agent's inspection
-    completes the review; do not recruit a third agent. Only the front
-    agent may self-review.
-  - Record the matching markers as lines in the squash body, one per
-    category touched: `Self-reviewed: wording only; meaning
-    unchanged`, `Self-reviewed: formatting only`, `Self-reviewed:
-    link fix only`, `Self-reviewed: non-normative documentation only`,
-    `Self-reviewed: trivial UI tweak`, `Self-reviewed: lockfile/dependency
-    version refresh only`, or `Self-reviewed: owner-stated exact change`.
-    Comment prose corrections take the wording
-    marker. No separate justification document or owner approval is
-    needed.
-- Consequential changes: every change not eligible for self-review
-  requires independent review. In particular, semantic changes to
-  credential custody, trust decisions, cryptography, protocol state,
-  or card retry behavior always require independent review. After an
-  independent review passes with zero Critical and zero High findings,
-  applying minor wording, comment, or documentation polish does not
-  require another external review round; re-review only when
-  substantive logic, security, protocol, cryptography, concurrency, or
-  signing behavior changes.
-- Semantic effect over line count: judge by semantic effect, not line
-  count or file extension. Any logic, signature, or control-flow change
-  requires independent review, even if one line. If the effect is
-  uncertain, investigate or obtain review. Do not split a consequential
-  change into small patches to evade review.
-- Disagreement: if there is any disagreement or doubt about whether
-  a change is trivial, treat it as consequential.
+- **Self-review** when the effect is bounded, readily understood and directly
+  verifiable. Inspect the final diff and run the relevant checks. Examples include
+  a link repair, a display-only typo in source, and a routine version refresh
+  from an unchanged trusted source with unchanged features and passing dependency gates.
+- **Focused review** when a bounded question would benefit from independent judgment.
+  Use one economical reviewer at ordinary effort. Give it the question, relevant
+  context and diff, e.g. whether a retry can deliver a callback twice.
+- **Deep review** for semantic changes to credential custody, trust decisions,
+  cryptography, signing, card retry behavior, protocol or shared cross-platform
+  contracts, release integrity (including CI security and build isolation), or
+  agent authority and review gates. Choose it also for consequential concurrency,
+  state-machine changes or uncertain interactions. Use one strong reviewer.
+  Reserve maximum reasoning effort for a specific difficulty the agent can name.
+
+Choose an authorized reviewer from a training organization distinct from every AI
+author of the diff. Skip candidates of unknown provenance and clarify unknown AI
+authorship before review. Respect quota and repository spending limits. If required
+review is unavailable, report the blocker before merge. Run the normal validation
+gates at every tier and record the choice and its reason in one sentence in the
+existing PR or handoff.
+
+Run one reviewer at a time. A clean review ends the round. Check each finding,
+explain rejected findings, implement accepted fixes and verify the revised change.
+A directly verified correction can close the review. Only if the fixes materially
+change the design or leave a consequential question open may the front agent
+choose a different model for a further pass. Give it the revised diff, addressed
+findings and remaining question. Never commission parallel opinions or a second
+opinion on an unchanged diff.
+
+For self-review, include a `Self-reviewed:` line in the squash body with the effect
+and the check performed. The front agent can inspect a worker's change directly.
+Assess related edits together. Splitting a consequential change cannot lower its tier.
 
 ## Personal data
 
@@ -374,6 +341,6 @@ delegation boundaries and escalation mechanics across languages.)
 4. Resolution (front agent):
    - The front agent verifies the reproduction, designs the core
      change, runs it through the required gates and independent
-     review, including a second reviewer for this protocol change,
+     review,
      then merges it in the core repository and issues an updated
      brief naming the new base commit.
