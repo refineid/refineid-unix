@@ -247,6 +247,9 @@ the implementation agent rules.
 
 The front agent chooses the review level from the effect of the complete change,
 the consequences of an error, and what the available checks establish.
+Only the front agent can close a change by self-review, including work delegated
+to a worker. Assess related edits together. If the effect remains uncertain,
+obtain independent review.
 
 - **Self-review** when the effect is bounded, readily understood and directly
   verifiable. Inspect the final diff and run the relevant checks. Examples include
@@ -257,7 +260,7 @@ the consequences of an error, and what the available checks establish.
   context and diff, e.g. whether a retry can deliver a callback twice.
 - **Deep review** for semantic changes to credential custody, trust decisions,
   cryptography, signing, card retry behavior, protocol or shared cross-platform
-  contracts, release integrity (including CI security and build isolation), or
+  contracts, security boundaries, release integrity (including CI security and build isolation), or
   agent authority and review gates. Choose it also for consequential concurrency,
   state-machine changes or uncertain interactions. Use one strong reviewer.
   Reserve maximum reasoning effort for a specific difficulty the agent can name.
@@ -265,21 +268,21 @@ the consequences of an error, and what the available checks establish.
 Choose an authorized reviewer from a training organization distinct from every AI
 author of the diff. Skip candidates of unknown provenance and clarify unknown AI
 authorship before review. Respect quota and repository spending limits. If required
-review is unavailable, report the blocker before merge. Run the normal validation
+review is unavailable, stop and report the blocker. Merge only after it passes. Run the normal validation
 gates at every tier and record the choice and its reason in one sentence in the
 existing PR or handoff.
 
-Run one reviewer at a time. A clean review ends the round. Check each finding,
-explain rejected findings, implement accepted fixes and verify the revised change.
-A directly verified correction can close the review. Only if the fixes materially
+Run one reviewer at a time. A clean review closes the review. Check each finding,
+explain rejected findings in the PR or handoff, implement accepted fixes and verify them.
+A directly verified correction can close the review. Apply the deep-review
+requirements to any newly introduced behavior. Only if the fixes materially
 change the design or leave a consequential question open may the front agent
 choose a different model for a further pass. Give it the revised diff, addressed
 findings and remaining question. Never commission parallel opinions or a second
 opinion on an unchanged diff.
 
 For self-review, include a `Self-reviewed:` line in the squash body with the effect
-and the check performed. The front agent can inspect a worker's change directly.
-Assess related edits together. Splitting a consequential change cannot lower its tier.
+and the check performed.
 
 ## Personal data
 
