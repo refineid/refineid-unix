@@ -34,7 +34,7 @@
   or any AI-naming trailer; subject + body only. The tracked
   `script/githook/commit-msg` hook refuses a message that carries one.
 - ASCII only in source, UTF-8 only where required.
-- New source files carry `Copyright 2026 Petri Koistinen` with no
+- New source files carry `Copyright YEAR Petri Koistinen` with no
   email address and HTTPS license URLs; shell scripts carry the
   one-line form under the shebang.
 - No Magic Codes - define everything (see [Types and numbers](#types-and-numbers)).
