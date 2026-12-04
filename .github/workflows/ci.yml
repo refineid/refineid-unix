@@ -1,9 +1,12 @@
 name: ci
 
+# Runs every day: the clean GitHub runners and a cold store are what no local
+# hook can prove, and a break there stays invisible until the next run. Every
+# push already passes the mandatory local hooks, so this never runs on one.
 'on':
   workflow_dispatch:
   schedule:
-    - cron: '0 5 * * 1'
+    - cron: '0 5 * * *'
 
 permissions:
   contents: read
