@@ -1,8 +1,7 @@
 name: ci
 
-# Runs every day: the clean GitHub runners and a cold store are what no local
-# hook can prove, and a break there stays invisible until the next run. Every
-# push already passes the mandatory local hooks, so this never runs on one.
+# Runs daily and by hand only: the mandatory local hooks already gate a push,
+# and the clean runners and a cold store are what they do not prove.
 'on':
   workflow_dispatch:
   schedule:
