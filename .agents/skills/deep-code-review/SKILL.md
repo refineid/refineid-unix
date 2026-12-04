@@ -25,7 +25,7 @@ CLI's catalog for supported model and effort values.
    ```sh
    [ -s "$PROMPT" ] && prompt=$(cat "$PROMPT") &&
      command agy --sandbox --mode plan --disable-slash-commands \
-       --print-timeout 10m --model "$MODEL" -p "$prompt"
+       --output-format stream-json --print-timeout 10m --model "$MODEL" -p "$prompt" > "$EVENTS"
    ```
 
    ```sh
@@ -36,13 +36,14 @@ CLI's catalog for supported model and effort values.
 
    On PowerShell resolve the binary with `Get-Command -CommandType Application`.
    Read the prompt with `Get-Content -Raw -ErrorAction Stop` and preserve UTF-8
-   when piping it to stdin. Use stdin for diffs exceeding argument-size limits.
-3. Enforce a ten-minute wall-clock limit externally for each attempt. Inspect the output and event stream. A
-   failed, incomplete, timed-out or tool-using run leaves the review unfilled.
+   when piping it to stdin. On any platform use an eligible stdin-capable runner
+   for diffs exceeding argument-size limits.
+3. Enforce a ten-minute wall-clock limit externally for each attempt. Inspect the output and
+   event stream. A failed, incomplete, timed-out or tool-using run leaves the review unfilled.
    Retry a transient failure once. Otherwise try another eligible runner with the
    same isolation, or stop when no candidate remains. For Claude CLI use plan
    mode with tools disabled. For OpenCode verify that the plan agent cannot
-   execute shell or external tools and pass the diff as prompt text. For Muse
+   use tools, including file reads and web access, and pass the diff as prompt text. For Muse
    use the empty preset and an empty workspace. Apply the same timeout and
    output checks to each runner.
 4. Verify findings against the actual code. Apply the stopping and follow-up

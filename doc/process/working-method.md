@@ -272,7 +272,8 @@ review is unavailable, stop and report the blocker. Merge only after it passes. 
 gates at every tier and record the choice and its reason in one sentence in the
 existing PR or handoff.
 
-Run one reviewer at a time. A clean review closes the review. Check each finding,
+Run one reviewer at a time. The front agent closes a clean review or one where
+every finding has been refuted with evidence. Check each finding,
 explain rejected findings in the PR or handoff, implement accepted fixes and verify them.
 A directly verified correction can close the review. Apply the deep-review
 requirements to any newly introduced behavior. Only if the fixes materially
