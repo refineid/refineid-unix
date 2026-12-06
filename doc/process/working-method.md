@@ -1,350 +1,125 @@
 # Working method
 
-How work moves from an idea to a merged, installed change in the RefineID
-repositories. The same text is in the five active implementation
-repositories (refineid-core, refineid-apple, refineid-android,
-refineid-unix, refineid-windows); a change to it is made in all five
-together.
-
-Write and read this file for every skill level: a person new to the
-project, a small model and a strong model must all be able to follow it.
-Use plain words, give exact commands, and assume no history. This file
-names the steps; this repository's AGENTS.md gives the exact commands for
-its gates, tests, review and install.
+Shared workflow for the five active RefineID repositories
+(`refineid-core`, `refineid-apple`, `refineid-android`, `refineid-unix`,
+`refineid-windows`). Keep all five copies byte-identical. Each repo's
+`AGENTS.md` gives its exact commands and local rules.
 
 ## Assurance over ceremony
 
-Exercise judgment to advance the task. Follow invariants without exception.
-Apply process in proportion to the change's risk and uncertainty. Do not
-create delegation or documentation merely to demonstrate
-activity. When a simpler workflow provides sufficient assurance, use it.
-Simplification applies only to default practices; it never removes
-required assurance or alters authority limits.
+- **Invariants (zero exceptions):** PINs, PUKs, and CAN never travel
+  over any network; PIN/PUK/CAN data, candidate lengths, and character
+  offsets are never logged; unconditional rules in `AGENTS.md` bind
+  equally.
+- **Required assurance:** the repo's gate floor for the change scope,
+  independent review when required below, STPA sized to the change when
+  a control structure is touched, and real-hardware acceptance before
+  merging card-mutating or retry-consuming changes (plus any other
+  hardware acceptance required by `AGENTS.md`).
+- **Default practices:** briefs and delegation can be simplified for
+  self-evident, low-risk work. Worktrees are never skipped — never edit
+  the main checkout directly.
+- **Owner-decided changes:** apply faithfully, verify the diff contains
+  nothing else, and land once the review tier passes. Escalate before
+  acting only if the request violates an invariant or spec.
+  Hook-maintained lockfile/version-stamp refreshes are expected side
+  effects, not scope expansion.
 
-An owner-decided change is not a design task. When the owner states
-the exact change, apply it faithfully, verify the diff contains
-nothing else, and land it once its review tier is satisfied.
-Do not re-litigate the decision; report defects found while
-verifying, and escalate before acting when the decision violates
-an invariant or contradicts a specification.
-Hook-maintained lockfile and version-stamp refreshes under a change
-are expected side effects, not scope expansion; confirm they change
-only versions and revisions, and investigate any new source.
+## Feedback and issues
 
-Instructions fall into three categories:
-
-- **Invariants**: unconditional requirements, namely the shared
-  security invariants: PINs, PUKs, and the CAN never travel over any
-  network, and PIN codes, PUK, CAN, PIN data, candidate lengths, and
-  character offsets are never logged. Unconditional rules in AGENTS.md
-  bind equally. Zero exceptions, regardless of change size.
-- **Required assurance**: at minimum, the repository's gate floor selected by change scope,
-  independent review where required below, STPA sized to the change
-  for any change with a control structure to analyse, and hardware
-  verification where AGENTS.md requires it.
-- **Default practices**: useful workflows (briefs, delegation) that the
-  front agent can simplify when a change is self-evident and adds no
-  risk. Worktrees are not simplifiable: the main checkout is never
-  edited directly. A simplified brief keeps every field of the brief
-  template; simplification shortens prose, never drops fields. The
-  front agent selects the review tier as described below.
-
-## Feedback drives the work
-
-Every step below exists to give feedback early. A controller that acts on
-a stale picture of the system makes unsafe decisions; the same holds for a
-developer or an agent. The loops are:
-
-- **The owner tries the change on real devices** and says what is wrong.
-- **Development builds show every error** on screen and in the system log
-  (this repository's AGENTS.md). Release builds log nothing.
-- **Gates** run at commit and push. Allowlisted prose-only changes run
-  documentation checks; code, mixed changes and unknown paths run the strict
-  engineering floor. Never bypass the hooks. Continuous integration reports problems after the merge; it never
-  gates one.
-- **Review** reads every diff before it merges: the front agent may
-  self-review directly verifiable low-risk changes; other diffs need independent review by a model
-  from a different family than the one that wrote the change, run as
-  this repository's AGENTS.md describes. See [Review](#review) below.
-- **STPA** (System-Theoretic Process Analysis) names the feedback each
-  controller needs. The method and its literature:
-  <https://github.com/refineid/refineid-core/blob/main/doc/stpa.md>. The
-  record: <https://github.com/refineid/refineid-core/blob/main/doc/security/stpa-rapp.md>.
-
-As soon as a confirmed defect or quality gap in existing code, tests,
-scripts, documentation, or hardware behavior is observed in any loop, the
-front agent files a GitHub issue (`gh issue create`, with
-`-R <owner>/<repo>` when filing from another checkout) immediately in the
-owning repository, with sanitized evidence, without waiting for user
-permission or the end of the task (following the repository's secrecy, personal-data, and security-reporting
-rules in `AGENTS.md`). Do not file issues for
-defects in the current branch's own unmerged changes; fix those in the
-branch. An implementation agent reports observed problems in its handoff
-for the front agent to confirm and file. A known defect is not parked as a
-future issue: the issue records it and the fix is queued behind the current
-change, each in its own branch.
-
-Disagreement is feedback too. When a request conflicts with a
-specification, the front agent says so to the owner and gives an honest
-view of which is better before any brief is written. Good design leads:
-if the design wins, the brief includes the specification change, and the
-specification change merges first. Usable beats strict: when strict
-wording would break real use, the brief proposes the practical behavior
-with a bounded rule. Never add privacy theatre: no extra padding or
-fixed sizes against observers of encrypted traffic beyond what the
-protocol requires.
+- Feedback comes from real-device testing, dev-build error logs
+  (release builds log nothing), commit/push hooks (CI reports after
+  merge; never bypass hooks), review, and STPA
+  ([stpa.md](https://github.com/refineid/refineid-core/blob/main/doc/stpa.md),
+  [stpa-rapp.md](https://github.com/refineid/refineid-core/blob/main/doc/security/stpa-rapp.md)).
+- **Issues are a judgment call, not a reflex.** Never file issues for
+  the current branch's own unmerged changes (fix them in the branch) or
+  speculative ideas. Search open issues first. Discuss ambiguous
+  findings with the owner at the next checkpoint or handoff; for clear,
+  confirmed, out-of-scope defects worth tracking, the front agent may
+  file or update an issue directly and link it in the handoff.
+  Implementation agents report findings in their handoff instead of
+  writing to the tracker.
+- **Disagreement is feedback:** if a request conflicts with a spec, say
+  so honestly before coding. Good design leads (update and merge the
+  spec first). Usable beats strict; no privacy theatre beyond protocol
+  requirements.
 
 ## Roles
 
-- **The owner** decides what the product should be and tests it.
-- **The front agent** talks with the owner. It turns a request, however
-  tentative, into a settled brief, hands the brief to an implementation
-  agent, checks what comes back, and integrates it. A person can be the
-  front agent.
-- **An implementation agent** does one brief at a time in one worktree
-  and reports.
+- **Owner:** sets product direction, approves major scope/design shifts,
+  and tests on real hardware.
+- **Front agent:** talks with the owner, decomposes work (or executes
+  small/tightly coupled changes directly without a brief), verifies
+  worker diffs, runs review, handles integration/installation, and
+  manages issue-tracker writes.
+- **Implementation agent:** executes one brief in its own worktree
+  (`../wt/<repo>-<topic>` on `<topic>`), runs gates by hand, and
+  reports exact commands/results and observed problems. Does not
+  commit, push, open PRs, merge, review, file issues, or install
+  (commit/push on the task branch only under an explicit owner order).
+  Stops after two failed attempts at the same problem without new
+  evidence (or four total) rather than weakening checks.
 
-### When to delegate
+**Briefs** (when delegating): quote the owner's words, state goal,
+authority/spec refs, constraints/allowed files, worktree/branch/base,
+verify commands, acceptance criteria, stop conditions, and required
+evidence.
 
-Delegate when the task has no open interpretation, a bounded change
-surface, and an independently checkable result. The front agent retains
-unresolved specification interpretation, security policy,
-cross-repository design,
-and acceptance decisions. Small or tightly coupled changes may be
-completed by the front agent itself rather than delegating; no brief
-is needed for work the front agent does itself.
-
-Assign implementation agents by demonstrated capability on the
-task class, not permanent model rankings. Every assignee follows
-the implementation agent rules.
-
-- **Scouting agent**: inventory callers, check references, report
-  paths and evidence.
-- **Coding agent**: implement an approved change and its specified
-  failure cases (for example, an adapter).
-- **Design agent**: draft changes to credential custody, retry behavior,
-  trust, or protocol state for front-agent decision.
-
-### A brief contains
-
-1. The owner's words, quoted.
-2. The goal in one or two sentences.
-3. The authority: specification sections, STPA identifiers, design
-   documents, issue numbers, and any owner order delegating commit
-   and push, with its commit and scan rules.
-4. Constraints: rules from AGENTS.md that matter here, what not to touch,
-   and allowed changes (files, interfaces, and the brief's
-   repository).
-5. Decisions already settled: invariants and behavior the worker must
-   preserve.
-6. Where to work: repository, worktree path, branch, base commit.
-7. How to verify: the exact gate and test commands.
-8. Acceptance: observable success and failure behavior.
-9. Stop and report when: contract changes, conflicting evidence, scope
-   expansion, two failed attempts at the same problem without new
-   evidence (an attempt is one edit-and-verify cycle; new evidence is
-   a new fact changing the diagnosis, not a different symptom of the
-   same cause), or four failed attempts in total across the brief.
-10. Evidence required: base revision, commands, exit status,
-    untested items.
-11. What to report: files changed, decisions made, results with commands,
-    open questions, a suggested commit message, and any observed problems
-    for the front agent to confirm and file.
-
-### An implementation agent
-
-- Works only in its own worktree. From the repository's main checkout:
-
-  ```sh
-  git fetch origin
-  git worktree add ../wt/<repository>-<topic> -b <topic> origin/main
-  ```
-
-  `../wt/` is the `wt` directory beside the main checkout; worktrees live
-  nowhere else.
-- Runs the gate and test commands from AGENTS.md by hand in the worktree.
-- An AI implementation agent runs sandboxed.
-- Does not commit, push, open pull requests, merge, review, file
-  issues, or install. It leaves the change uncommitted and reports any
-  observed problems in its handoff for the front agent to confirm and
-  file immediately. An explicit owner order may grant
-  commit on and push to the assigned task branch, for one run only,
-  with the commit and scan rules in the brief; opening pull requests,
-  review, issue filing,
-  installation, and the merge stay with the front agent.
-- Resolves local implementation choices itself when they preserve all
-  invariants, security policy, and settled decisions. Escalates
-  anything beyond the brief touching security policy, anything
-  ambiguous, and anything that changes the brief's contract.
-- After two unsuccessful attempts at the same problem without new
-  evidence, or four unsuccessful attempts in total across the
-  brief, stop work and report the smallest reproduction, what was
-  tried, what uncommitted changes remain, and the unresolved
-  question. Never weaken a check or test to complete the brief.
-- Reports decisions and ambiguities instead of guessing; the front agent
-  takes the ones that are the owner's to the owner.
-- Reports what it ran and what the result was, word for word. "Not run" is
-  a valid result; a claimed result that was not run is not.
-
-### The front agent
-
-- Treats a worker's report as a guide to inspection, not proof. Inspects
-  the actual diff, checks scope and invariants, and verifies the required
-  evidence against the final code, not the report. Re-runs checks when the
-  evidence is missing, stale, or affected by subsequent edits. Hardware
-  acceptance remains required where AGENTS.md requires it.
-- Files GitHub issues (`gh issue create`) immediately as soon as it
-  observes a confirmed defect or quality gap -- or confirms one reported
-  in a worker handoff -- without waiting for user permission or the end
-  of the task: searches existing open issues first, follows the
-  repository's secrecy, personal-data, and security-reporting rules, and
-  files each confirmed defect or quality gap in the owning repository with
-  sanitized evidence. Do not file issues for defects in the current
-  branch's own unmerged changes; fix those in the branch.
-- Verifies commits and pushes directly in its own session using git
-  log and status, never from an agent's report. If the owner drives an
-  agent directly, it stands down rather than fight for the machine.
-- Scans the diff, and every text it publishes, for personal data (see
-  below) and secrets.
-- Runs independent review, when the selected tier calls for it;
-  fixes or rejects each finding, and lists the rejected ones with the
-  reason in the pull request.
-- A hardware acceptance item (a real card must complete something)
-  blocks the merge: the front agent asks the owner to run it and
-  proceeds to merge only after it passes. Merging first and filing a
-  follow-up issue instead is not allowed.
-- Commits, pushes through the gates, opens the pull request, merges it
-  by squash without rebasing onto main first and, where AGENTS.md
-  defines installation, installs the merged main on the owner's
-  devices when the change affects a shipped application (its code,
-  build, dependencies, or behavior); when in doubt, install. The
-  squash carries a body composed from the branch's commits, passed
-  explicitly, so no footer reaches history, with the sole exception
-  of the required `Self-reviewed:` marker for self-reviewed
-  changes.
-- Removes the worktree and deletes the branch only after the merge is
-  confirmed, each in its own step. Destructive commands are never
-  chained after other commands. Signing secrets are never copied or
-  removed by agents.
-- Gives two changes that edit the same files to agents one after the
-  other: the second starts from main after the first has merged.
-- Asks the owner one question at a time, the most impactful first, and
-  carries on with unblocked work between answers.
-- Says in chat, before merging, what the change does beyond the brief:
-  a new flag, a changed default or exit code, a step on a machine. The
-  pull request description does not count as telling, and a step beyond
-  the brief waits for the owner's word.
-- Presents the comparative review and the design before a dramatic
-  change (a big port, a merge of implementations, a deletion of a
-  stack) and starts only on approval.
-- Adds no user-visible state, message, outcome or option without asking
-  first; a new case reuses an existing outcome or error instead of
-  inventing one.
-- Tells the owner what changed and what to test, briefly, naming
-  specification identifiers (MF, EF.CardAccess), not bare hex.
+**Front-agent integration rules:**
+- Verify worker diffs and git state directly — never trust reports alone.
+- Hardware acceptance (for card-mutating or retry-consuming changes, or
+  where `AGENTS.md` requires it) blocks merge — never merge first and
+  file a follow-up.
+- Announce in chat before merging anything beyond the brief (new flags,
+  defaults, exit codes, machine steps) or any new user-visible state.
+- Squash-merge without rebasing onto `main` first; compose the squash
+  body explicitly (no stray trailers; include `Self-reviewed:` for
+  self-reviewed changes). Remove worktree and branch in separate steps
+  after merge is confirmed; never copy or delete signing secrets.
+- Install merged `main` on the owner's devices when a shipped app
+  changes (where `AGENTS.md` defines install).
+- Serialize overlapping edits to the same files. Ask the owner one
+  question at a time and continue unblocked work meanwhile.
 
 ## Review
 
-The front agent chooses the review level from the effect of the complete change,
-the consequences of an error, and what the available checks establish.
-Only the front agent can close a change by self-review, including work delegated
-to a worker. Assess related edits together. If the effect remains uncertain,
-obtain independent review.
+Choose the tier from the complete change's effect, error consequences,
+and what automated checks establish. Only the front agent may close by
+self-review.
 
-- **Self-review** when the effect is bounded, readily understood and directly
-  verifiable. Inspect the final diff and run the relevant checks. Examples include
-  a link repair, a display-only typo in source, and a routine version refresh
-  from an unchanged trusted source with unchanged features and passing dependency gates.
-- **Focused review** when a bounded question would benefit from independent judgment.
-  Use one economical reviewer at ordinary effort. Give it the question, relevant
-  context and diff, e.g. whether a retry can deliver a callback twice.
-- **Deep review** for semantic changes to credential custody, trust decisions,
-  cryptography, signing, card retry behavior, protocol or shared cross-platform
-  contracts, security boundaries, release integrity (including CI security and build isolation), or
-  agent authority and review gates. Choose it also for consequential concurrency,
-  state-machine changes or uncertain interactions. Use one strong reviewer.
-  Reserve maximum reasoning effort for a specific difficulty the agent can name.
+- **Self-review:** bounded, directly verifiable low-risk changes (e.g.,
+  link/typo fixes, routine unchanged-feature version refreshes). Add a
+  `Self-reviewed:` line in the squash body.
+- **Focused review:** one economical reviewer at ordinary effort for a
+  bounded question.
+- **Deep review:** semantic changes to credential custody, trust,
+  cryptography, signing, card retries, protocol/cross-platform
+  contracts, security boundaries, release integrity, agent authority or
+  review gates, or risky concurrency/state machines. Use one strong
+  reviewer.
 
-Choose an authorized reviewer from a training organization distinct from every AI
-author of the diff. Skip candidates of unknown provenance and clarify unknown AI
-authorship before review. Respect quota and repository spending limits. If required
-review is unavailable, stop and report the blocker. Merge only after it passes. Run the normal validation
-gates at every tier and record the choice and its reason in one sentence in the
-existing PR or handoff.
+Independent reviewers must come from a **training organization distinct
+from every AI author of the diff** (skip unknown provenance; respect
+quota/spending limits; stop and report if unavailable). Run one
+reviewer at a time. Check every finding, explain rejections in the PR
+or handoff, and verify fixes. Only run another model on a revised diff
+if fixes materially change the design or leave an open consequential
+question — never run parallel reviews on an unchanged diff. Record the
+review tier and reason in one sentence in the PR or handoff.
 
-Run one reviewer at a time. The front agent closes a clean review or one where
-every finding has been refuted with evidence. Check each finding,
-explain rejected findings in the PR or handoff, implement accepted fixes and verify them.
-A directly verified correction can close the review. Apply the deep-review
-requirements to any newly introduced behavior. Only if the fixes materially
-change the design or leave a consequential question open may the front agent
-choose a different model for a further pass. Give it the revised diff, addressed
-findings and remaining question. Never commission parallel opinions or a second
-opinion on an unchanged diff.
+## Public hygiene and what is kept
 
-For self-review, include a `Self-reviewed:` line in the squash body with the effect
-and the check performed.
-
-## Personal data
-
-These repositories are public. Nothing that is kept may hold personal
-data: no person's name, identity code, certificate content, card, device
-or reader serial number, PIN or card access number, host or device name,
-network address, or the date of a person's test. That covers code, tests,
-commits, issues, pull requests, news entries and any log pasted into them.
-Tests use synthetic identities. Redact a log before it is quoted.
-Public text never names another vendor's middleware or a private
-repository; findings are stated in neutral terms.
-
-## What is kept and what is not
-
-Kept:
-
-- **Specifications** state the protocol as it is at its stamped version.
-- **Design documents** describe the product as it is now: screens,
-  behaviour, rules. They carry no history.
-- **The STPA record** in refineid-core.
-- **A news track**: `news.md` in this repository's documentation
-  directory. One line per change, newest first, in the form
-  `YYYY-MM-DD What changed, in one sentence. [Where](link)`, the link
-  pointing to the design document, specification or pull request that
-  holds the substance. It is an index, not a diary.
-- **Pull request descriptions** say what changed, why, how it was tested,
-  and what the review found.
-- **Issues** hold confirmed defects and gaps that are not fixed yet.
-
-Not kept: chat, briefs, agent transcripts and other working material. What
-matters from them is written into the documents above before the work
-ends.
-
-## Illustrative example: platform adapter delegation and escalation
-
-(The paths, symbols, and events below are illustrative; they show
-delegation boundaries and escalation mechanics across languages.)
-
-1. Context: a platform adapter needs an updated card status notification.
-2. Decomposition (front agent):
-   - Verifies the protocol interface is settled in the design documents.
-   - Issues a brief to an implementation agent:
-     - Allowed changes: `adapter/monitor.*`, `tests/adapter_tests.*`.
-     - Decisions settled: preserve retry intervals; reuse the existing
-       status enum.
-     - Stop and report when: handling the event requires modifying core
-       protocol types or core repositories.
-     - Acceptance: the event updates local status; disconnect resets
-       state; tests pass.
-3. Execution and escalation (implementation agent):
-   - The worker implements the adapter logic in `adapter/monitor.*`.
-   - The worker finds that the core status event type lacks an error
-     variant needed for this case.
-   - Escalation: instead of inventing an unapproved variant or editing
-     core repositories, the worker halts per the brief's stop condition:
-     "Stopped: handling this status requires adding a variant to
-     `CardError` in core. Uncommitted work remains: partial adapter
-     logic and the reproduction test in `tests/adapter_tests.*`."
-4. Resolution (front agent):
-   - The front agent verifies the reproduction, designs the core
-     change, runs it through the required gates and independent
-     review,
-     then merges it in the core repository and issues an updated
-     brief naming the new base commit.
+- Never put credentials, PIN/PUK/CAN data or candidate lengths, card
+  secrets, personal data, persistent device IDs, private workspace
+  paths, private repo names, or other vendors' middleware names in
+  repositories, commits, PRs, issues, logs, screenshots, or fixtures.
+  Use synthetic test identities and redact logs.
+- RefineID has no security embargo policy; security findings may be
+  public, except working exploit detail for an unfixed flaw (tell the
+  owner privately).
+- **Kept:** specs (`doc/protocols/`), current-state design docs, the
+  STPA record, `news.md` (one-line index, newest first), PR
+  descriptions, and issues.
+- **Not kept:** chat, briefs, and agent transcripts — capture anything
+  lasting in the kept artifacts above.
