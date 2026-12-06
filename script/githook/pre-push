@@ -12,6 +12,13 @@
 # binary built there is ever reused here.
 set -eu
 
+git_dir=$(git rev-parse --path-format=absolute --git-dir)
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+if [ "$git_dir" = "$common_dir" ] || [ "$(git branch --show-current)" = "main" ]; then
+    echo "Refusing push from main checkout or on main; use a worktree under ../wt/." >&2
+    exit 1
+fi
+
 root=$(git rev-parse --show-toplevel)
 updates=$(mktemp "${TMPDIR:-/tmp}/refineid-push-updates.XXXXXX")
 trap 'rm -f "$updates"' EXIT INT TERM
