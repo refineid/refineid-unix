@@ -2,6 +2,13 @@
 # Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
 set -eu
 
+git_dir=$(git rev-parse --path-format=absolute --git-dir)
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+if [ "$git_dir" = "$common_dir" ] || [ "$(git branch --show-current)" = "main" ]; then
+    echo "Refusing commit in main checkout or on main; use a worktree under ../wt/." >&2
+    exit 1
+fi
+
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
