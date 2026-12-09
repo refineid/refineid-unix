@@ -628,7 +628,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -902,7 +902,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1921,7 +1921,7 @@ source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b
 
 [[package]]
 name = "refineid-client"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "getrandom 0.4.3",
  "hex",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-dev-errors"
-version = "26.12.6"
+version = "26.12.9"
 
 [[package]]
 name = "refineid-digest"
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-gui"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "refineid-dev-errors",
  "refineid-gui-core",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-gui-core"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "hex",
  "refineid-client",
@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-gui-fltk"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "fltk",
  "refineid-dev-errors",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-gui-gtk4"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "gtk4",
  "refineid-client",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-lib-core"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "aes 0.9.4",
  "cbc",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-lib-pcsc"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "pcsc",
  "refineid-dev-errors",
@@ -2101,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-lib-tls"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "refineid-doc-sign",
  "refineid-lib-core",
@@ -2191,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-rapp-core"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-unix-pkcs11"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "libc",
  "refineid-dev-errors",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-unix-pkcs11-local"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "refineid-pkcs11",
 ]
@@ -2356,7 +2356,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2413,7 +2413,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2777,7 +2777,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3111,7 +3111,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3271,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "26.12.6"
+version = "26.12.9"
 dependencies = [
  "proc-macro2",
  "rustc_lexer",
