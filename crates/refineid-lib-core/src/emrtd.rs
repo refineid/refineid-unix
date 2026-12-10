@@ -2458,16 +2458,32 @@ ERIKSSON<<ANNA<MARIA<<<<<<<<<<";
 
     #[test]
     fn extract_mrz_with_long_form_length() {
-        // 90 chars fits in a short-form length byte; force the
-        // long-form path with an intentionally-padded ASN.1 buffer
-        // by manually building the bytes.
-        let fixture_len = u8::try_from(TD1_FIXTURE.len()).expect("TD1_FIXTURE is 90 bytes");
-        let mut bytes = vec![0x5F, 0x1F, 0x81, fixture_len];
-        bytes.extend_from_slice(TD1_FIXTURE.as_bytes());
-        let bytes_len = u8::try_from(bytes.len()).expect("90-byte fixture + 4-byte header = 94");
-        let mut outer = vec![0x61, 0x81, bytes_len];
-        outer.extend_from_slice(&bytes);
-        let dg1_typed = Dg1Bytes::parse(&outer).expect("DG1 wrapper");
+        const BER_LONG_FORM_1B: u8 = 0x81;
+        const PADDING_TLV_TAG: u8 = 0x80;
+        const PADDING_VALUE_LEN: usize = 40;
+        const PADDING_FILL_BYTE: u8 = b'P';
+
+        // Non-minimal long-form length for a 90-byte payload is rejected by refineid-ber.
+        let mrz_len = u8::try_from(TD1_FIXTURE.len()).expect("TD1_FIXTURE fits in u8");
+        let [mrz_tag_hi, mrz_tag_lo] = dg_tag::MRZ_DATA.to_be_bytes();
+        let mut non_minimal_inner = vec![mrz_tag_hi, mrz_tag_lo, BER_LONG_FORM_1B, mrz_len];
+        non_minimal_inner.extend_from_slice(TD1_FIXTURE.as_bytes());
+        let outer_len = u8::try_from(non_minimal_inner.len()).expect("inner fits in u8");
+        let mut non_minimal_outer = vec![DG1_WRAPPER_TAG_BYTE, BER_LONG_FORM_1B, outer_len];
+        non_minimal_outer.extend_from_slice(&non_minimal_inner);
+        assert!(matches!(
+            Dg1Bytes::parse(&non_minimal_outer),
+            Err(BerError::UnsupportedLengthForm)
+        ));
+
+        // A DG1 payload of at least 128 bytes uses canonical one-byte long-form length.
+        let mut body = ber::tlv(PADDING_TLV_TAG, vec![PADDING_FILL_BYTE; PADDING_VALUE_LEN])
+            .expect("padding TLV encodes");
+        let inner = ber::tlv2(dg_tag::MRZ_DATA, TD1_FIXTURE.as_bytes()).expect("MRZ TLV encodes");
+        body.extend_from_slice(&inner);
+        let outer = ber::tlv(DG1_WRAPPER_TAG_BYTE, body).expect("long-form DG1 encodes");
+        assert_eq!(outer[1], BER_LONG_FORM_1B);
+        let dg1_typed = Dg1Bytes::parse(&outer).expect("canonical long-form DG1 wrapper");
         let mrz = extract_mrz_string(&dg1_typed).expect("extract");
         assert_eq!(mrz, TD1_FIXTURE);
     }
