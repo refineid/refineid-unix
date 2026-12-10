@@ -259,7 +259,7 @@ pub fn get_with_rapp_client_auth(url: &Uri, pair: PairId) -> Result<String, Http
     // other HTTPS client in this crate judges it.
     let versions: &[&rustls::SupportedProtocolVersion] =
         &[&rustls::version::TLS13, &rustls::version::TLS12];
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let resolver = Arc::new(RappClientCertResolver::new(pair, origin));
 
     let config = rustls::ClientConfig::builder_with_provider(provider)

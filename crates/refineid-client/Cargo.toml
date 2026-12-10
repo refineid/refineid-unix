@@ -16,9 +16,8 @@ path = "src/bin/refineid.rs"
 workspace = true
 
 [features]
-# rustls by default, and nothing else. The default build stays free
-# of cmake, of a C++ toolchain and of a system OpenSSL -- ring builds
-# with cc alone. Without a TLS backend,
+# rustls (aws-lc-rs) by default, without needing a system OpenSSL.
+# Without a TLS backend,
 # `document sign --timestamp eu-qualified` could not reach
 # authorities that publish only an HTTPS endpoint.
 default = ["tls-rustls"]

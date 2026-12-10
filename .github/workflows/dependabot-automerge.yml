@@ -1,4 +1,5 @@
 # Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 name: Dependabot auto-merge
 
 on:
@@ -9,7 +10,51 @@ on:
 permissions: {}
 
 jobs:
+  verify:
+    if: >-
+      github.event.sender.login == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'dependabot/cargo/') &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out Dependabot PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install system dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          cmake pkg-config libpcsclite-dev libgtk-4-dev
+          libx11-dev libxext-dev libxft-dev libxinerama-dev
+          libxcursor-dev libxrender-dev libxfixes-dev
+          libpango1.0-dev libcairo2-dev libgl1-mesa-dev libglu1-mesa-dev
+
+      - name: Build and test with warnings denied
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo test --workspace --locked
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit
+
+      - name: Audit dependencies
+        run: cargo audit -D warnings
+
   merge:
+    needs: verify
     # GitHub's built-in token cannot update workflow files.
     if: >-
       github.event.sender.login == 'dependabot[bot]' &&

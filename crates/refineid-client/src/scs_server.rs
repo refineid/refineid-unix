@@ -228,7 +228,7 @@ fn server_config(
     identity: &scs_identity::ScsIdentity,
 ) -> Result<Arc<rustls::ServerConfig>, String> {
     use pkcs8::EncodePrivateKey as _;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let encoded = identity
         .key
         .to_pkcs8_der()
@@ -368,7 +368,7 @@ mod tests {
         let answer = std::thread::scope(|scope| -> Result<Vec<u8>, Box<dyn core::error::Error>> {
             let server = scope
                 .spawn(|| run_listener(&listener, &config, &backend, &manager, false, Some(1)));
-            let provider = rustls::crypto::ring::default_provider();
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
             let verifier = Arc::new(PinVerifier {
                 pinned: obtained.identity.cert_der.clone(),
                 verifying_key: *obtained.identity.key.verifying_key(),
@@ -439,7 +439,7 @@ mod tests {
         std::thread::scope(|scope| -> Result<(), Box<dyn core::error::Error>> {
             let server = scope
                 .spawn(|| run_listener(&listener, &config, &backend, &manager, false, Some(2)));
-            let provider = rustls::crypto::ring::default_provider();
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
             let verifier = Arc::new(PinVerifier {
                 pinned: obtained.identity.cert_der.clone(),
                 verifying_key: *obtained.identity.key.verifying_key(),

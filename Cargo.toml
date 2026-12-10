@@ -20,7 +20,7 @@ members = [
 # YY.M.D, the UTC day the code last changed, stamped by the pre-commit
 # hook (script/version-stamp.sh). refineid_lib_core::VERSION appends the
 # build number B for the project version YY.M.D.B.
-version = "26.12.6"
+version = "26.12.10"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Petri Koistinen"]
@@ -60,13 +60,12 @@ fltk = "1.5.24"
 gtk4 = "0.11"
 
 # rustls backend for server-authenticated HTTPS (TSA calls, trusted
-# lists, validator APIs). `ring` rather than the default aws-lc-rs:
-# ring builds with cc alone where aws-lc-rs wants cmake, so the build
-# needs neither a C++ toolchain nor a system OpenSSL.
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# lists, validator APIs) using the default aws-lc-rs crypto provider
+# (post-quantum hybrid key exchange, active maintenance).
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
 # The platform's trust store judges a server certificate: the Security
 # framework on macOS, rustls-native-certs elsewhere. It adds no crypto
-# provider of its own; rustls's ring provider verifies.
+# provider of its own; rustls's aws-lc-rs provider verifies.
 rustls-platform-verifier = "0.7.1"
 
 # SHA-256 digests and hex encoding for diagnostic output.
@@ -79,7 +78,7 @@ proptest = "1"
 # DNSSEC-first resolution for certificate and timestamp endpoints. Hickory
 # performs local validation against the bundled root trust anchor; Tokio is
 # used only by a short-lived current-thread runtime around each attempt.
-hickory-resolver = { version = "0.26.1", default-features = false, features = ["dnssec-ring", "system-config", "tokio"] }
+hickory-resolver = { version = "0.26.1", default-features = false, features = ["dnssec-aws-lc-rs", "system-config", "tokio"] }
 tokio = { version = "1", default-features = false, features = ["net", "rt", "time"] }
 
 # Socket options std cannot set before bind: the mDNS browse shares the

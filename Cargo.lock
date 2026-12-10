@@ -78,6 +78,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+dependencies = [
+ "aws-lc-sys",
+ "untrusted 0.7.1",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "fs_extra",
+ "pkg-config",
+]
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -219,6 +243,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ff2a8126fff0f8c839080d619675a585e61720bb12d2baceae45769fd66f155"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -574,10 +600,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "ecdsa"
-version = "0.17.0"
+name = "dunce"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "ecdsa"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest",
@@ -712,6 +744,12 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "fs_extra"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "futures-channel"
@@ -1099,6 +1137,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bitflags",
  "cfg-if",
  "data-encoding",
@@ -1112,7 +1151,6 @@ dependencies = [
  "lru-cache",
  "parking_lot",
  "rand",
- "ring",
  "rustls-pki-types",
  "thiserror",
  "time",
@@ -1128,6 +1166,7 @@ version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
+ "aws-lc-rs",
  "bitflags",
  "data-encoding",
  "idna",
@@ -1411,6 +1450,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1683,9 +1732,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -1882,8 +1931,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-apdu"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "refineid-build-number",
  "zeroize",
@@ -1891,13 +1940,13 @@ dependencies = [
 
 [[package]]
 name = "refineid-atr"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 
 [[package]]
 name = "refineid-auth"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "getrandom 0.4.3",
  "hmac",
@@ -1911,17 +1960,17 @@ dependencies = [
 
 [[package]]
 name = "refineid-ber"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 
 [[package]]
 name = "refineid-build-number"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 
 [[package]]
 name = "refineid-client"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "getrandom 0.4.3",
  "hex",
@@ -1949,8 +1998,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-cms"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "base64ct",
  "const-oid",
@@ -1968,12 +2017,12 @@ dependencies = [
 
 [[package]]
 name = "refineid-dev-errors"
-version = "26.12.6"
+version = "26.12.10"
 
 [[package]]
 name = "refineid-digest"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "md-5",
  "sha1",
@@ -1982,8 +2031,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-doc-sign"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "base64ct",
  "const-oid",
@@ -2011,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-gui"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "refineid-dev-errors",
  "refineid-gui-core",
@@ -2022,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-gui-core"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "hex",
  "refineid-client",
@@ -2037,7 +2086,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-gui-fltk"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "fltk",
  "refineid-dev-errors",
@@ -2049,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-gui-gtk4"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "gtk4",
  "refineid-client",
@@ -2065,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-lib-core"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "aes 0.9.4",
  "cbc",
@@ -2092,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-lib-pcsc"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "pcsc",
  "refineid-dev-errors",
@@ -2101,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-lib-tls"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "refineid-doc-sign",
  "refineid-lib-core",
@@ -2113,8 +2162,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-pace"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "aes 0.9.4",
  "bp384",
@@ -2135,8 +2184,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-pcsc"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "pcsc",
  "refineid-apdu",
@@ -2145,8 +2194,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-pkcs11"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "getrandom 0.4.3",
  "hex",
@@ -2166,8 +2215,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-pkcs15"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "refineid-apdu",
  "refineid-ber",
@@ -2176,8 +2225,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-rapp"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
@@ -2191,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-rapp-core"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -2205,16 +2254,16 @@ dependencies = [
 
 [[package]]
 name = "refineid-remote"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "refineid-digest",
 ]
 
 [[package]]
 name = "refineid-scs"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "aes-gcm",
  "base64ct",
@@ -2231,8 +2280,8 @@ dependencies = [
 
 [[package]]
 name = "refineid-sign"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "refineid-apdu",
  "refineid-auth",
@@ -2243,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-unix-pkcs11"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "libc",
  "refineid-dev-errors",
@@ -2257,15 +2306,15 @@ dependencies = [
 
 [[package]]
 name = "refineid-unix-pkcs11-local"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "refineid-pkcs11",
 ]
 
 [[package]]
 name = "refineid-x509"
-version = "26.12.7"
-source = "git+https://github.com/refineid/refineid-core.git?branch=main#7de6797b57a4d367db1d384189cb6297c38ec9eb"
+version = "26.12.10"
+source = "git+https://github.com/refineid/refineid-core.git?branch=main#d43c5a12df0963d95c901760693cb9a9b2e1dc17"
 dependencies = [
  "const-oid",
  "refineid-ber",
@@ -2303,7 +2352,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -2365,9 +2414,9 @@ version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
+ "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -2428,9 +2477,10 @@ version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -2520,9 +2570,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2530,18 +2580,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2550,9 +2600,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2967,6 +3017,12 @@ dependencies = [
 
 [[package]]
 name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
+
+[[package]]
+name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
@@ -3271,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "26.12.6"
+version = "26.12.10"
 dependencies = [
  "proc-macro2",
  "rustc_lexer",

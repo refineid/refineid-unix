@@ -261,7 +261,7 @@ fn request_with_rustls(
             Ok("1.2") => &[&rustls::version::TLS12],
             _ => &[&rustls::version::TLS12, &rustls::version::TLS13],
         };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .map_err(|e| HttpsError::Tls(format!("protocol versions: {e}")))?

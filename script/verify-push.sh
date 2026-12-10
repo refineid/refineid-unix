@@ -41,4 +41,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "== verify-push: rustdoc =="
 cargo doc --workspace --no-deps
 
+if command -v cargo-audit >/dev/null 2>&1; then
+    echo "== verify-push: cargo audit =="
+    cargo audit -D warnings
+fi
+
 echo "pre-push full floor passed."
