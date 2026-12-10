@@ -59,7 +59,7 @@ jobs:
           for dir in $LOCK_DIRS; do
             echo "::group::$dir"
             json=$(mktemp "$RUNNER_TEMP/audit-XXXXXX")
-            if cargo audit --file "$dir/Cargo.lock" --json > "$json"; then
+            if cargo audit -D warnings --file "$dir/Cargo.lock" --json > "$json"; then
               echo "no advisory in $dir"
             else
               status=1
@@ -73,7 +73,7 @@ jobs:
               }
               if [ -z "$findings" ]; then
                 echo "::error::cargo audit failed for $dir without naming a vulnerability" >&2
-                cargo audit --file "$dir/Cargo.lock" || true
+                cargo audit -D warnings --file "$dir/Cargo.lock" || true
                 findings='The audit failed without naming a vulnerability; its cause is in the step log.'
               else
                 printf '%s\n' "$findings"
