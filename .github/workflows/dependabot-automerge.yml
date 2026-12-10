@@ -3,65 +3,20 @@
 name: Dependabot auto-merge
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize]
+  workflow_run:
+    workflows: [Dependabot verify]
+    types: [completed]
 
 permissions: {}
 
 jobs:
-  verify:
-    if: >-
-      github.event.sender.login == 'dependabot[bot]' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'dependabot/cargo/') &&
-      !github.event.pull_request.draft
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Check out Dependabot PR head
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Install system dependencies
-        run: >-
-          sudo apt-get update && sudo apt-get install -y
-          cmake pkg-config libpcsclite-dev libgtk-4-dev
-          libx11-dev libxext-dev libxft-dev libxinerama-dev
-          libxcursor-dev libxrender-dev libxfixes-dev
-          libpango1.0-dev libcairo2-dev libgl1-mesa-dev libglu1-mesa-dev
-
-      - name: Build and test with warnings denied
-        env:
-          RUSTFLAGS: -D warnings
-        run: |
-          cargo check --workspace --all-targets --locked
-          cargo test --workspace --locked
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-audit
-
-      - name: Audit dependencies
-        run: cargo audit -D warnings
-
   merge:
-    needs: verify
-    # GitHub's built-in token cannot update workflow files.
+    # Merge only after Dependabot verify succeeds on a same-repo Dependabot PR.
     if: >-
-      github.event.sender.login == 'dependabot[bot]' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'dependabot/cargo/') &&
-      !github.event.pull_request.draft
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/cargo/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -69,16 +24,24 @@ jobs:
     outputs:
       merge_sha: ${{ steps.merge.outputs.merge_sha }}
     steps:
-      # Use only PR metadata with the write token.
-      - name: Squash merge when eligible
+      # Use only PR metadata with the write token; never check out PR code.
+      - name: Squash merge verified Dependabot PR
         id: merge
         run: |
-          if ! gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"; then
+          pr_url=$(gh pr list --repo "$REPO" --head "$PR_HEAD_BRANCH" --state open \
+            --json url,author,isDraft,headRefOid \
+            --jq '.[] | select((.author.login == "app/dependabot" or .author.login == "dependabot[bot]") and (.isDraft | not) and .headRefOid == env.PR_HEAD_SHA) | .url' \
+            | head -n 1)
+          if [[ -z "$pr_url" ]]; then
+            echo "::notice::No matching open Dependabot PR for $PR_HEAD_SHA."
+            exit 0
+          fi
+          if ! gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$pr_url"; then
             sleep "$GITHUB_STATE_RETRY_INTERVAL"
-            gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"
+            gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$pr_url"
           fi
           for ((attempt = 0; attempt < MERGE_CONFIRM_ATTEMPTS; attempt++)); do
-            merge_sha=$(gh pr view "$PR_URL" --json state,mergeCommit \
+            merge_sha=$(gh pr view "$pr_url" --json state,mergeCommit \
               --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
             if [[ -n "$merge_sha" ]]; then
               printf 'merge_sha=%s\n' "$merge_sha" >> "$GITHUB_OUTPUT"
@@ -91,8 +54,9 @@ jobs:
           MERGE_CONFIRM_ATTEMPTS: "6"
           GITHUB_STATE_RETRY_INTERVAL: "5"
           GH_TOKEN: ${{ github.token }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
+          PR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
 
   audit:
     needs: merge
